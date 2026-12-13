@@ -50,12 +50,17 @@ _GITHUB_MCP_IMAGE = (
 
 _COMMAND_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 
-_FILESYSTEM_TOOLS = frozenset(
+_READ_ONLY_FILESYSTEM_TOOLS = frozenset(
     {
         "view_file",
         "find_file",
         "list_directory",
         "search_directory",
+    }
+)
+
+_FILESYSTEM_TOOLS = _READ_ONLY_FILESYSTEM_TOOLS | frozenset(
+    {
         "create_file",
         "edit_file",
     }
@@ -193,32 +198,90 @@ def load_and_scrub_credentials() -> tuple[str, str]:
     return api_key, github_token
 
 
-def is_path_within_workspace(raw_path: str, workspace_real: str) -> bool:
-    """Return True iff raw_path resolves (after symlink expansion) inside workspace_real."""
+def resolve_app_data_dir(raw_app_data_dir: str | None = None) -> str:
+    """Resolve the SDK app_data_dir matching LocalConnection._default_app_data_dir()."""
+    base = (raw_app_data_dir or "").strip() or os.path.join("~", ".gemini", "antigravity")
+    return os.path.realpath(os.path.expanduser(base))
+
+
+def _extra_allowed_dirs_for_tool(
+    tool_name: str, allowed_readonly_dirs: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Return extra allowed directories only for read-only filesystem tools."""
+    return allowed_readonly_dirs if tool_name in _READ_ONLY_FILESYSTEM_TOOLS else ()
+
+
+def _is_within_brain_mcp_dir(candidate: str, brain_dir_real: str) -> bool:
+    """Return True iff candidate resolves inside <brain_dir>/<conversation_id>/mcp."""
+    if os.path.commonpath([brain_dir_real, candidate]) != brain_dir_real:
+        return False
+    rel = os.path.relpath(candidate, brain_dir_real)
+    if rel in (".", ".."):
+        return False
+    parts = rel.split(os.sep)
+    return len(parts) >= 2 and parts[0] not in ("", ".", "..") and parts[1] == "mcp"
+
+
+def is_path_within_allowed_dirs(
+    raw_path: str,
+    workspace_real: str,
+    extra_allowed_dirs: tuple[str, ...] = (),
+) -> bool:
+    """Return True iff raw_path resolves (after symlink expansion) inside workspace_real or extra_allowed_dirs.
+
+    Entries in extra_allowed_dirs ending with ``/*/mcp`` match ``<base>/<id>/mcp``
+    (e.g. ``<app_data_dir>/brain/<conversation_id>/mcp``) after symlink expansion.
+    """
     if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
         return False
     try:
         ws_real = os.path.realpath(workspace_real)
         candidate = os.path.realpath(os.path.join(ws_real, raw_path))
-        return os.path.commonpath([ws_real, candidate]) == ws_real
+        for allowed_dir in (ws_real, *extra_allowed_dirs):
+            if not allowed_dir:
+                continue
+            wildcard_suffix = f"{os.sep}*{os.sep}mcp"
+            if allowed_dir.endswith(wildcard_suffix):
+                base_real = os.path.realpath(allowed_dir[: -len(wildcard_suffix)])
+                if _is_within_brain_mcp_dir(candidate, base_real):
+                    return True
+                continue
+            allowed_real = os.path.realpath(allowed_dir)
+            if os.path.commonpath([allowed_real, candidate]) == allowed_real:
+                return True
+        return False
     except (ValueError, OSError):
         return False
 
 
-def _is_valid_path_value(val: Any, workspace_real: str) -> bool:
+def is_path_within_workspace(raw_path: str, workspace_real: str) -> bool:
+    """Return True iff raw_path resolves (after symlink expansion) inside workspace_real."""
+    return is_path_within_allowed_dirs(raw_path, workspace_real)
+
+
+def _is_valid_path_value(
+    val: Any,
+    workspace_real: str,
+    extra_allowed_dirs: tuple[str, ...] = (),
+) -> bool:
     """Validate a single path string or non-empty sequence of path strings."""
     if isinstance(val, str):
-        return is_path_within_workspace(val, workspace_real)
+        return is_path_within_allowed_dirs(val, workspace_real, extra_allowed_dirs)
     if isinstance(val, (list, tuple)) and val:
         return all(
-            isinstance(item, str) and is_path_within_workspace(item, workspace_real)
+            isinstance(item, str)
+            and is_path_within_allowed_dirs(item, workspace_real, extra_allowed_dirs)
             for item in val
         )
     return False
 
 
-def validate_filesystem_args(args: Any, workspace_real: str) -> bool:
-    """Validate that any path arguments in a filesystem tool call stay inside workspace_real."""
+def validate_filesystem_args(
+    args: Any,
+    workspace_real: str,
+    extra_allowed_dirs: tuple[str, ...] = (),
+) -> bool:
+    """Validate that any path arguments in a filesystem tool call stay inside allowed directories."""
     if not isinstance(args, dict):
         return False
 
@@ -229,7 +292,7 @@ def validate_filesystem_args(args: Any, workspace_real: str) -> bool:
             continue
         norm_key = str(key).lower().replace("_", "")
         if norm_key in _NORMALIZED_PATH_ARG_KEYS:
-            if not _is_valid_path_value(val, workspace_real):
+            if not _is_valid_path_value(val, workspace_real, extra_allowed_dirs):
                 return False
             checked_any = True
         elif norm_key not in _KNOWN_NON_PATH_FS_KEYS:
@@ -238,7 +301,7 @@ def validate_filesystem_args(args: Any, workspace_real: str) -> bool:
     if not checked_any and unknown_items:
         # Fail closed on unrecognized argument keys that may carry path(s)
         for _, val in unknown_items:
-            if not _is_valid_path_value(val, workspace_real):
+            if not _is_valid_path_value(val, workspace_real, extra_allowed_dirs):
                 return False
 
     return True
@@ -323,23 +386,65 @@ def build_user_turn_prompt(
     return "\n\n".join(sections)
 
 
-def is_github_mcp_repo_mismatch(
-    base_tool: str, args: dict[str, Any], expected_repository: str
-) -> bool:
-    """Return True if a GitHub MCP call targets a repository other than expected_repository."""
-    if not expected_repository or "/" not in expected_repository:
-        return False
+_DIRECT_MCP_ARG_KEYS = frozenset(
+    {
+        "owner",
+        "repo",
+        "query",
+        "q",
+        "pullNumber",
+        "pull_number",
+        "issue_number",
+        "issueNumber",
+        "event",
+    }
+)
 
-    expected_norm = expected_repository.strip().lower()
-    owner = args.get("owner")
-    repo = args.get("repo")
+
+def iter_mcp_arg_payloads(args: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return all candidate MCP argument dicts (top-level and nested Arguments/arguments).
+
+    Validates every present layer so benign top-level fields cannot mask malicious
+    nested Arguments/arguments (or vice versa), and non-dict wrapper values fail closed.
+    """
+    if not isinstance(args, dict):
+        return [{}]
+
+    payloads: list[dict[str, Any]] = []
+    if _DIRECT_MCP_ARG_KEYS & set(args.keys()):
+        payloads.append(args)
+
+    for wrapper_key in ("Arguments", "arguments"):
+        if wrapper_key in args and args[wrapper_key] is not None:
+            nested = args[wrapper_key]
+            payloads.append(nested if isinstance(nested, dict) else {})
+
+    return payloads or [args]
+
+
+def _normalize_id_number(val: Any) -> str:
+    """Normalize integer, float-integer (e.g. 78.0), or string PR/issue numbers."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return str(int(val)) if val.is_integer() else str(val)
+    return str(val).strip()
+
+
+def _is_single_mcp_repo_mismatch(
+    base_tool: str, payload: dict[str, Any], expected_norm: str
+) -> bool:
+    owner = payload.get("owner")
+    repo = payload.get("repo")
 
     if base_tool in _SEARCH_GITHUB_MCP_TOOLS:
         if owner is not None or repo is not None:
             candidate = f"{str(owner or '').strip()}/{str(repo or '').strip()}".lower()
             if candidate != expected_norm:
                 return True
-        query = str(args.get("query") or args.get("q") or "").strip().lower()
+        query = str(payload.get("query") or payload.get("q") or "").strip().lower()
         if not query:
             return True
         repo_qualifiers = re.findall(r"(?<![a-zA-Z0-9_-])repo:([^\s)]+)", query)
@@ -356,37 +461,69 @@ def is_github_mcp_repo_mismatch(
     return candidate != expected_norm
 
 
-def is_github_mcp_target_mismatch(
+def is_github_mcp_repo_mismatch(
+    base_tool: str, args: dict[str, Any], expected_repository: str
+) -> bool:
+    """Return True if any candidate payload targets a repository other than expected_repository."""
+    if not expected_repository or "/" not in expected_repository:
+        return False
+
+    expected_norm = expected_repository.strip().lower()
+    return any(
+        _is_single_mcp_repo_mismatch(base_tool, payload, expected_norm)
+        for payload in iter_mcp_arg_payloads(args)
+    )
+
+
+def _is_single_mcp_target_mismatch(
     base_tool: str,
-    args: dict[str, Any],
+    payload: dict[str, Any],
     expected_pr_number: str,
     expected_issue_number: str,
 ) -> bool:
-    """Return True if a GitHub MCP write tool targets a different PR/issue number."""
     if base_tool in {"pull_request_review_write", "add_comment_to_pending_review"}:
         if not expected_pr_number:
             return True
-        raw_pr = args.get("pullNumber", args.get("pull_number"))
-        if raw_pr is None or str(raw_pr).strip() != expected_pr_number.strip():
+        raw_pr = payload.get("pullNumber", payload.get("pull_number"))
+        norm_pr = _normalize_id_number(raw_pr)
+        if not norm_pr or norm_pr != expected_pr_number.strip():
             return True
 
     if base_tool == "add_issue_comment":
         target = (expected_pr_number or expected_issue_number).strip()
         if not target:
             return True
-        raw_issue = args.get("issue_number", args.get("issueNumber"))
-        if raw_issue is None or str(raw_issue).strip() != target:
+        raw_issue = payload.get("issue_number", payload.get("issueNumber"))
+        norm_issue = _normalize_id_number(raw_issue)
+        if not norm_issue or norm_issue != target:
             return True
 
     return False
 
 
+def is_github_mcp_target_mismatch(
+    base_tool: str,
+    args: dict[str, Any],
+    expected_pr_number: str,
+    expected_issue_number: str,
+) -> bool:
+    """Return True if any candidate payload targets a different PR/issue number."""
+    return any(
+        _is_single_mcp_target_mismatch(
+            base_tool, payload, expected_pr_number, expected_issue_number
+        )
+        for payload in iter_mcp_arg_payloads(args)
+    )
+
+
 def is_disallowed_review_event(args: dict[str, Any]) -> bool:
-    """Return True if pull_request_review_write specifies APPROVE or REQUEST_CHANGES."""
-    event_val = args.get("event")
-    if event_val is None or str(event_val).strip() == "":
-        return False
-    return str(event_val).strip().upper() != "COMMENT"
+    """Return True if any candidate payload specifies a non-COMMENT review event."""
+    for payload in iter_mcp_arg_payloads(args):
+        event_val = payload.get("event")
+        if event_val is not None and str(event_val).strip() != "":
+            if str(event_val).strip().upper() != "COMMENT":
+                return True
+    return False
 
 
 def validate_tool_call(
@@ -399,6 +536,7 @@ def validate_tool_call(
     expected_repository: str,
     expected_pr_number: str,
     expected_issue_number: str,
+    allowed_readonly_dirs: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
     """Deterministic security gate for all built-in and MCP tool calls."""
     if not tool_name:
@@ -408,25 +546,44 @@ def validate_tool_call(
         return False, f"Tool '{tool_name}' received non-dict arguments"
     args = tool_args or {}
     base_tool = tool_name.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+    wrapper_server = ""
+
+    if base_tool == "call_mcp_tool":
+        wrapper_server = str(
+            args.get("ServerName") or args.get("server_name") or ""
+        ).strip().lower()
+        inner_tool = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+        if not inner_tool:
+            return False, "MCP wrapper call_mcp_tool missing ToolName"
+        base_tool = inner_tool.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
 
     if is_restricted_mode and base_tool not in allowed_restricted_tools:
         return False, f"Tool '{tool_name}' is not permitted in restricted mode"
 
     if base_tool in _FILESYSTEM_TOOLS:
-        if not validate_filesystem_args(args, workspace_real):
+        extra_dirs = _extra_allowed_dirs_for_tool(base_tool, allowed_readonly_dirs)
+        if not validate_filesystem_args(
+            args, workspace_real, extra_allowed_dirs=extra_dirs
+        ):
             return (
                 False,
                 f"Filesystem tool '{tool_name}' target resolves outside workspace",
             )
 
-    is_github_mcp = base_tool in _ALL_GITHUB_MCP_TOOLS or tool_name.startswith(
-        ("github/", "github__", "mcp__github")
+    is_github_mcp = (
+        wrapper_server == "github"
+        or base_tool in _ALL_GITHUB_MCP_TOOLS
+        or tool_name.startswith(("github/", "github__", "mcp__github"))
     )
     if is_github_mcp:
         if is_github_mcp_repo_mismatch(base_tool, args, expected_repository):
+            arg_keys = sorted(
+                {str(k) for p in iter_mcp_arg_payloads(args) for k in p.keys()}
+            )
             return (
                 False,
-                f"Blocked GitHub MCP '{base_tool}' outside repository '{expected_repository}'",
+                f"Blocked GitHub MCP '{base_tool}' outside repository "
+                f"'{expected_repository}' (arg keys: {arg_keys})",
             )
         if is_github_mcp_target_mismatch(
             base_tool, args, expected_pr_number, expected_issue_number
@@ -436,9 +593,16 @@ def validate_tool_call(
                 f"Blocked GitHub MCP '{base_tool}' targeting unauthorized PR/issue number",
             )
         if base_tool == "pull_request_review_write" and is_disallowed_review_event(args):
+            disallowed_events = [
+                str(p.get("event"))
+                for p in iter_mcp_arg_payloads(args)
+                if p.get("event") is not None
+                and str(p.get("event")).strip() != ""
+                and str(p.get("event")).strip().upper() != "COMMENT"
+            ]
             return (
                 False,
-                f"Blocked non-COMMENT pull request review event '{args.get('event')}'",
+                f"Blocked non-COMMENT pull request review event '{disallowed_events[0] if disallowed_events else ''}'",
             )
 
     return True, ""
@@ -788,13 +952,20 @@ async def main() -> None:
                 enable_subagents=False,
             )
 
+        app_data_dir = resolve_app_data_dir(os.environ.get("AGY_APP_DATA_DIR"))
+        mcp_schema_dir = os.path.realpath(os.path.join(app_data_dir, "mcp"))
+        brain_mcp_schema_pattern = os.path.join(
+            os.path.realpath(os.path.join(app_data_dir, "brain")), "*", "mcp"
+        )
+        allowed_readonly_dirs = (mcp_schema_dir, brain_mcp_schema_pattern)
+
         workspace_policies = _as_policy_list(policy.workspace_only([workspace_real]))
         fs_realpath_denies = [
             policy.deny(
                 fs_tool,
-                when=lambda args, ws=workspace_real: not validate_filesystem_args(
-                    args, ws
-                ),
+                when=lambda args, ws=workspace_real, ro=_extra_allowed_dirs_for_tool(
+                    fs_tool, allowed_readonly_dirs
+                ): not validate_filesystem_args(args, ws, extra_allowed_dirs=ro),
                 name=f"enforce_realpath_{fs_tool}",
             )
             for fs_tool in sorted(_FILESYSTEM_TOOLS)
@@ -852,17 +1023,16 @@ async def main() -> None:
                     expected_repository=repository,
                     expected_pr_number=pr_number,
                     expected_issue_number=issue_number,
+                    allowed_readonly_dirs=allowed_readonly_dirs,
                 )
                 if not allowed:
                     print(f"[SECURITY] {reason}", file=sys.stderr)
-                    return types.HookResult(allow=False)
+                    return types.HookResult(allow=False, message=reason)
                 return types.HookResult(allow=True)
             except Exception as exc:
-                print(
-                    f"[SECURITY] Denying tool call due to guard exception: {exc}",
-                    file=sys.stderr,
-                )
-                return types.HookResult(allow=False)
+                err_msg = f"Denying tool call due to guard exception: {exc}"
+                print(f"[SECURITY] {err_msg}", file=sys.stderr)
+                return types.HookResult(allow=False, message=err_msg)
 
         budget_config = types.BudgetConfig(
             max_model_calls=25,
@@ -881,6 +1051,7 @@ async def main() -> None:
             hooks=[security_guard_hook],
             budget_config=budget_config,
             workspaces=[workspace_real],
+            app_data_dir=app_data_dir,
         )
 
         print("Starting Antigravity Agent...")
