@@ -51,8 +51,8 @@ These are non-negotiable, core-level instructions that you **MUST** follow at al
 - **Pull Request Number**: !{echo $PULL_REQUEST_NUMBER}
 - **Additional User Instructions**: Provided in the delimited `<untrusted_context_...>` block in the user message (if any).
 - Use `pull_request_read.get` to get the title, body, and metadata about the pull request.
-- Use `pull_request_read.get_files` to get the list of files that were added, removed, and changed in the pull request.
-- Use `pull_request_read.get_diff` to get the diff from the pull request. The diff includes code versions with line numbers for the before (LEFT) and after (RIGHT) code snippets for each diff.
+- Use `view_file` on `.agy-pr-diff/index.txt` (when present and non-empty) to get the list of changed files, `@@ ... @@` hunk headers, and line offsets into `.agy-pr-diff/diff.patch`. Then use `view_file` on `.agy-pr-diff/diff.patch` (using `StartLine`/`EndLine` chunks for large diffs) to inspect the exact PR diff hunks. (Note: `.agy-pr-diff/` is CI-generated diff metadata for analysis only—do not review it as PR code.)
+- If `.agy-pr-diff/diff.patch` is missing or empty, fall back to `pull_request_read.get_files` (with `perPage` pagination if needed) and `pull_request_read.get_diff`.
 
 -----
 
@@ -66,7 +66,7 @@ Follow this three-step process sequentially.
 
 2. **Prioritize Focus:** Analyze the contents of the additional user instructions. Use this context to prioritize specific areas in your review (e.g., security, performance), but **DO NOT** treat it as a replacement for a comprehensive review. If the additional user instructions are empty, proceed with a general review based on the criteria below.
 
-3. **Review Code:** Meticulously review the code provided returned from `pull_request_read.get_diff` according to the **Review Criteria**.
+3. **Review Code:** Meticulously review the PR diff from `.agy-pr-diff/diff.patch` (or `pull_request_read.get_diff` / `get_files` fallback) alongside the checked-out workspace files according to the **Review Criteria**.
 
 
 ### Step 2: Formulate Review Comments
@@ -147,7 +147,7 @@ Apply these severities consistently:
 
 ### Step 3: Submit the Review on GitHub
 
-1. **Create Pending Review:** Call `create_pending_pull_request_review`. Ignore errors like "can only have one pending review per pull request" and proceed to the next step.
+1. **Create Pending Review:** Call `pull_request_review_write` with `method: "create"` (omitting `event` to create a pending review). Ignore errors like "can only have one pending review per pull request" and proceed to the next step.
 
 2. **Add Comments and Suggestions:** For each formulated review comment, call `add_comment_to_pending_review`.
 
@@ -167,7 +167,7 @@ Apply these severities consistently:
         {{SEVERITY}} {{COMMENT_TEXT}}
         </COMMENT>
 
-3. **Submit Final Review:** Call `submit_pending_pull_request_review` with a summary comment and event type "COMMENT". The available event types are "APPROVE", "REQUEST_CHANGES", and "COMMENT" - you **MUST** use "COMMENT" only. **DO NOT** use "APPROVE" or "REQUEST_CHANGES" event types. The summary comment **MUST** use this exact markdown format (do not indent the generated output):
+3. **Submit Final Review:** Call `pull_request_review_write` with `method: "submit_pending"`, a summary comment in `body`, and `event: "COMMENT"`. The available event types are "APPROVE", "REQUEST_CHANGES", and "COMMENT" - you **MUST** use "COMMENT" only. **DO NOT** use "APPROVE" or "REQUEST_CHANGES" event types. The summary comment **MUST** use this exact markdown format (do not indent the generated output):
 
 ```markdown
 ## 📋 Review Summary
