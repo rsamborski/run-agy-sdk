@@ -856,6 +856,40 @@ _MAX_BUDGET_CEILINGS: dict[str, int] = {
 }
 
 
+def _parse_positive_int_env_explicit(
+    env_var: str,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: int,
+) -> tuple[int, bool]:
+    """Parse a bounded positive integer from an env var; return (value, was_valid_override)."""
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default, False
+    try:
+        parsed = int(raw)
+    except ValueError:
+        print(
+            f"::warning::Invalid integer for {env_var}={raw!r}; using default {default}.",
+            file=sys.stderr,
+        )
+        return default, False
+    if parsed < min_val:
+        print(
+            f"::warning::{env_var}={parsed} is below minimum {min_val}; using default {default}.",
+            file=sys.stderr,
+        )
+        return default, False
+    if parsed > max_val:
+        print(
+            f"::warning::{env_var}={parsed} exceeds ceiling {max_val}; clamping to {max_val}.",
+            file=sys.stderr,
+        )
+        return max_val, True
+    return parsed, True
+
+
 def parse_positive_int_env(
     env_var: str,
     default: int,
@@ -864,30 +898,9 @@ def parse_positive_int_env(
     max_val: int,
 ) -> int:
     """Parse a bounded positive integer from an environment variable with safe fallback."""
-    raw = os.environ.get(env_var, "").strip()
-    if not raw:
-        return default
-    try:
-        parsed = int(raw)
-    except ValueError:
-        print(
-            f"::warning::Invalid integer for {env_var}={raw!r}; using default {default}.",
-            file=sys.stderr,
-        )
-        return default
-    if parsed < min_val:
-        print(
-            f"::warning::{env_var}={parsed} is below minimum {min_val}; using default {default}.",
-            file=sys.stderr,
-        )
-        return default
-    if parsed > max_val:
-        print(
-            f"::warning::{env_var}={parsed} exceeds ceiling {max_val}; clamping to {max_val}.",
-            file=sys.stderr,
-        )
-        return max_val
-    return parsed
+    return _parse_positive_int_env_explicit(
+        env_var, default, min_val=min_val, max_val=max_val
+    )[0]
 
 
 def build_budget_limits() -> dict[str, int]:
@@ -899,15 +912,18 @@ def build_budget_limits() -> dict[str, int]:
         "max_output_tokens": "AGY_MAX_OUTPUT_TOKENS",
         "max_total_tokens": "AGY_MAX_TOTAL_TOKENS",
     }
-    limits = {
-        key: parse_positive_int_env(
+    limits: dict[str, int] = {}
+    explicit_total = False
+    for key, env_var in env_map.items():
+        val, was_explicit = _parse_positive_int_env_explicit(
             env_var,
             _DEFAULT_BUDGET_LIMITS[key],
             max_val=_MAX_BUDGET_CEILINGS[key],
         )
-        for key, env_var in env_map.items()
-    }
-    if not os.environ.get("AGY_MAX_TOTAL_TOKENS", "").strip():
+        limits[key] = val
+        if key == "max_total_tokens":
+            explicit_total = was_explicit
+    if not explicit_total:
         min_total = limits["max_input_tokens"] + limits["max_output_tokens"]
         limits["max_total_tokens"] = min(
             max(limits["max_total_tokens"], min_total),
@@ -950,7 +966,7 @@ def _to_jsonable_dict(obj: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, val in raw.items():
         ok, norm_val = _normalize_json_scalar(val)
-        if ok:
+        if ok and norm_val is not None:
             result[str(key)] = norm_val
     return result
 
@@ -958,16 +974,30 @@ def _to_jsonable_dict(obj: Any) -> dict[str, Any]:
 def extract_execution_stats(response: Any, agent: Any) -> dict[str, Any]:
     """Collect any execution stats, token usage, or stop reason exposed by the SDK."""
     stats: dict[str, Any] = {}
-    for source in (agent, response):
+    conversation = None
+    if agent is not None:
+        try:
+            conversation = getattr(agent, "conversation", None)
+        except Exception:
+            conversation = None
+
+    for source in (conversation, agent, response):
         if source is None:
             continue
-        for container_attr in ("stats", "usage", "usage_metadata", "budget_status"):
+        for container_attr in (
+            "total_usage",
+            "stats",
+            "usage",
+            "usage_metadata",
+            "budget_status",
+        ):
             try:
                 container = getattr(source, container_attr, None)
             except Exception:
                 continue
             stats.update(_to_jsonable_dict(container))
         for scalar_attr in (
+            "last_turn_stop_reason",
             "stop_reason",
             "finish_reason",
             "budget_exceeded",
@@ -984,13 +1014,19 @@ def extract_execution_stats(response: Any, agent: Any) -> dict[str, Any]:
             if val is not None:
                 ok, norm_val = _normalize_json_scalar(val)
                 if ok and norm_val is not None:
-                    stats[scalar_attr] = norm_val
+                    target_key = (
+                        "stop_reason"
+                        if scalar_attr == "last_turn_stop_reason"
+                        else scalar_attr
+                    )
+                    stats[target_key] = norm_val
     return stats
 
 
 _BUDGET_STOP_REASON_TOKENS = (
     "budget",
     "max_tokens",
+    "max_total",
     "max_model_calls",
     "max_tool_calls",
     "max_input",
@@ -999,10 +1035,22 @@ _BUDGET_STOP_REASON_TOKENS = (
 )
 
 
+def _finite_number(val: Any) -> int | float | None:
+    if (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    ):
+        return val
+    return None
+
+
 def detect_budget_cap_warning(
     stats: dict[str, Any],
     budget_limits: dict[str, int],
     full_text: str,
+    *,
+    review_submitted: bool = False,
 ) -> str | None:
     """Return a human-readable warning if the session appears capped by budget or returned empty."""
     reasons: list[str] = []
@@ -1024,16 +1072,42 @@ def detect_budget_cap_warning(
         ("total_tokens", "max_total_tokens"),
     )
     for stat_key, limit_key in counter_pairs:
-        observed = stats.get(stat_key)
+        observed = _finite_number(stats.get(stat_key))
         limit = budget_limits.get(limit_key)
-        if (
-            isinstance(observed, (int, float))
-            and not isinstance(observed, bool)
-            and math.isfinite(observed)
-            and limit is not None
-            and observed >= limit
-        ):
+        if observed is not None and limit is not None and observed >= limit:
             reasons.append(f"{stat_key}={observed} reached {limit_key}={limit}")
+
+    # SDK UsageMetadata semantics: max_input_tokens caps net uncached prompt tokens,
+    # max_output_tokens caps candidates + thoughts, max_total_tokens caps their sum.
+    prompt_tokens = _finite_number(stats.get("prompt_token_count"))
+    cached_tokens = _finite_number(stats.get("cached_content_token_count")) or 0
+    net_input: int | float | None = None
+    if prompt_tokens is not None:
+        net_input = max(0, prompt_tokens - cached_tokens)
+        in_limit = budget_limits.get("max_input_tokens")
+        if in_limit is not None and net_input >= in_limit:
+            reasons.append(
+                f"net_input_tokens={net_input} reached max_input_tokens={in_limit}"
+            )
+
+    cand_tokens = _finite_number(stats.get("candidates_token_count"))
+    thought_tokens = _finite_number(stats.get("thoughts_token_count"))
+    net_output: int | float | None = None
+    if cand_tokens is not None or thought_tokens is not None:
+        net_output = (cand_tokens or 0) + (thought_tokens or 0)
+        out_limit = budget_limits.get("max_output_tokens")
+        if out_limit is not None and net_output >= out_limit:
+            reasons.append(
+                f"net_output_tokens={net_output} reached max_output_tokens={out_limit}"
+            )
+
+    if net_input is not None and net_output is not None:
+        net_total = net_input + net_output
+        tot_limit = budget_limits.get("max_total_tokens")
+        if tot_limit is not None and net_total >= tot_limit:
+            reasons.append(
+                f"net_total_tokens={net_total} reached max_total_tokens={tot_limit}"
+            )
 
     if reasons:
         return (
@@ -1042,7 +1116,7 @@ def detect_budget_cap_warning(
             "max-input-tokens / max-total-tokens inputs if reviewing large PRs."
         )
 
-    if not full_text.strip():
+    if not full_text.strip() and not review_submitted:
         return (
             "Antigravity agent session exited with an empty final response; "
             "it may have hit a budget limit "
@@ -1055,31 +1129,29 @@ def detect_budget_cap_warning(
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _POSITIVE_ASCII_INT_RE = re.compile(r"^[1-9][0-9]*$")
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
 def _is_review_submission_tool_call(tool_name: str, tool_args: Any) -> bool:
     """Return True if a tool call submits a GitHub pull request review."""
     if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
         return False
-    base_tool = tool_name.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+    base_tool = _strip_tool_prefix(tool_name)
     if base_tool == "call_mcp_tool":
-        raw_inner = tool_args.get("ToolName") or tool_args.get("tool_name")
-        if not isinstance(raw_inner, str):
+        ok_tool, inner_tool = _extract_mcp_wrapper_field(
+            tool_args, "ToolName", "tool_name"
+        )
+        if not ok_tool or not inner_tool:
             return False
-        base_tool = raw_inner.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+        base_tool = _strip_tool_prefix(inner_tool)
     if base_tool not in {"pull_request_review_write", "submit_pending_pull_request_review"}:
         return False
     if base_tool == "submit_pending_pull_request_review":
         return True
-    payloads = [tool_args]
-    for wrapper_key in ("Arguments", "arguments"):
-        nested = tool_args.get(wrapper_key)
-        if isinstance(nested, dict):
-            payloads.append(nested)
-    for payload in payloads:
+    for payload in iter_mcp_arg_payloads(tool_args):
         method = str(payload.get("method") or "").strip().lower()
         event = str(payload.get("event") or "").strip()
-        if method == "submit_pending" or bool(event):
+        if method == "submit_pending" or (method in {"", "create"} and bool(event)):
             return True
     return False
 
@@ -1092,6 +1164,7 @@ def post_budget_cap_fallback_review(
     stats: dict[str, Any],
     *,
     api_base_url: str = "https://api.github.com",
+    allow_create_new: bool = True,
 ) -> str:
     """Submit an open PENDING review or post a COMMENT review when a review hits budget cap."""
     repo_clean = (repository or "").strip()
@@ -1121,22 +1194,37 @@ def post_budget_cap_fallback_review(
             f"{cap_warning}\n\n"
             f"**Execution stats:** `{stats_json}`"
         )
-        list_req = urllib.request.Request(
-            f"{reviews_url}?per_page=100", headers=headers, method="GET"
-        )
-        with urllib.request.urlopen(list_req, timeout=15) as resp:
-            reviews = json.loads(resp.read().decode("utf-8"))
 
         pending_id: int | None = None
-        if isinstance(reviews, list):
-            for rev in reviews:
-                if (
-                    isinstance(rev, dict)
-                    and str(rev.get("state") or "").upper() == "PENDING"
-                    and isinstance(rev.get("id"), int)
-                    and not isinstance(rev.get("id"), bool)
-                ):
-                    pending_id = rev["id"]
+        next_url: str | None = f"{reviews_url}?per_page=100"
+        for _ in range(20):
+            if not next_url:
+                break
+            list_req = urllib.request.Request(next_url, headers=headers, method="GET")
+            with urllib.request.urlopen(list_req, timeout=15) as resp:
+                reviews = json.loads(resp.read().decode("utf-8"))
+                resp_headers = getattr(resp, "headers", None)
+                link_header = (
+                    resp_headers.get("Link", "")
+                    if resp_headers is not None and hasattr(resp_headers, "get")
+                    else ""
+                )
+            if isinstance(reviews, list):
+                for rev in reviews:
+                    if (
+                        isinstance(rev, dict)
+                        and str(rev.get("state") or "").upper() == "PENDING"
+                        and isinstance(rev.get("id"), int)
+                        and not isinstance(rev.get("id"), bool)
+                    ):
+                        pending_id = rev["id"]
+            match = _NEXT_LINK_RE.search(link_header or "")
+            candidate_next = match.group(1) if match else None
+            next_url = (
+                candidate_next
+                if candidate_next and candidate_next.startswith(f"{base}/")
+                else None
+            )
 
         payload_bytes = json.dumps({"event": "COMMENT", "body": body}).encode("utf-8")
         post_headers = {**headers, "Content-Type": "application/json"}
@@ -1151,6 +1239,9 @@ def post_budget_cap_fallback_review(
                 pass
             return "submitted_pending"
 
+        if not allow_create_new:
+            return "skipped_no_pending"
+
         create_req = urllib.request.Request(
             reviews_url,
             data=payload_bytes,
@@ -1160,6 +1251,12 @@ def post_budget_cap_fallback_review(
         with urllib.request.urlopen(create_req, timeout=15):
             pass
         return "created_comment_review"
+    except urllib.error.HTTPError as exc:
+        print(
+            f"::warning::Failed to post budget-cap fallback PR review: HTTPError (HTTP {exc.code})",
+            file=sys.stderr,
+        )
+        return "failed"
     except (urllib.error.URLError, TimeoutError, TypeError, ValueError, OSError) as exc:
         print(
             f"::warning::Failed to post budget-cap fallback PR review: {type(exc).__name__}",
@@ -1486,7 +1583,6 @@ async def main() -> None:
 
         @hooks.pre_tool_call_decide
         async def security_guard_hook(data: types.ToolCall) -> types.HookResult:
-            nonlocal review_submitted
             try:
                 t_name = getattr(data, "name", "") or ""
                 t_args = getattr(data, "args", None)
@@ -1504,14 +1600,25 @@ async def main() -> None:
                 if not allowed:
                     print(f"[SECURITY] {reason}", file=sys.stderr)
                     return types.HookResult(allow=False, message=reason)
-                # Best-effort pre-execution tracking (SDK only exposes pre_tool_call_decide)
-                if _is_review_submission_tool_call(t_name, t_args):
-                    review_submitted = True
                 return types.HookResult(allow=True)
             except Exception as exc:
                 err_msg = f"Denying tool call due to guard exception: {exc}"
                 print(f"[SECURITY] {err_msg}", file=sys.stderr)
                 return types.HookResult(allow=False, message=err_msg)
+
+        registered_hooks: list[Any] = [security_guard_hook]
+        post_tool_call_decorator = getattr(hooks, "post_tool_call", None)
+        if callable(post_tool_call_decorator):
+
+            @post_tool_call_decorator
+            async def track_review_submission_hook(data: Any) -> None:
+                nonlocal review_submitted
+                t_name = getattr(data, "name", "") or ""
+                t_args = getattr(data, "args", None)
+                if _is_review_submission_tool_call(t_name, t_args):
+                    review_submitted = True
+
+            registered_hooks.append(track_review_submission_hook)
 
         budget_limits = build_budget_limits()
         budget_config = types.BudgetConfig(**budget_limits)
@@ -1522,7 +1629,7 @@ async def main() -> None:
             mcp_servers=[github_mcp],
             capabilities=capabilities,
             policies=policies,
-            hooks=[security_guard_hook],
+            hooks=registered_hooks,
             budget_config=budget_config,
             workspaces=[workspace_real],
             app_data_dir=app_data_dir,
@@ -1561,7 +1668,10 @@ async def main() -> None:
             if execution_stats:
                 print(f"[BUDGET] Execution stats: {stats_json}")
             cap_warning = detect_budget_cap_warning(
-                execution_stats, budget_limits, full_text
+                execution_stats,
+                budget_limits,
+                full_text,
+                review_submitted=review_submitted,
             )
             if cap_warning:
                 print(f"::warning::{cap_warning}", file=sys.stderr)
@@ -1578,13 +1688,14 @@ async def main() -> None:
                         file=sys.stderr,
                     )
 
-        if is_review_mode and cap_warning and not review_submitted:
+        if is_review_mode and cap_warning:
             fallback_outcome = post_budget_cap_fallback_review(
                 repository,
                 pr_number,
                 github_token,
                 cap_warning,
                 execution_stats,
+                allow_create_new=not review_submitted,
             )
             print(f"[BUDGET] Fallback PR review outcome: {fallback_outcome}")
     finally:
