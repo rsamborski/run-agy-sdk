@@ -812,6 +812,69 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 out_content = f.read()
             self.assertIn('stats={"prompt_token_count": 686757}', out_content)
 
+    async def test_main_review_mode_posts_fallback_review_when_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(
+                run_agent,
+                "post_budget_cap_fallback_review",
+                return_value="created_comment_review",
+            ) as mock_fallback:
+                await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_called_once()
+            call_args = mock_fallback.call_args.args
+            self.assertEqual(call_args[:3], ("rsamborski/run-agy-sdk", "42", "ghs-tok"))
+            self.assertIn("empty final response", call_args[3])
+
+    async def test_main_review_mode_skips_fallback_if_review_already_submitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _SubmittingAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    guard_hook = self.config.kwargs["hooks"][0]
+                    await guard_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                        )
+                    )
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _SubmittingAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(
+                run_agent, "post_budget_cap_fallback_review"
+            ) as mock_fallback:
+                await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+
 
 class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
     """Unit tests for configurable BudgetConfig parsing, stats extraction, and cap warnings."""
@@ -944,6 +1007,113 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
                 else:
                     self.assertIsNotNone(warning)
                     self.assertIn(expected_substr, warning)
+
+    def test_post_budget_cap_fallback_review_submits_existing_pending_review(self):
+        requests_made: list[tuple[str, str, dict | None]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: object) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            requests_made.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": 101, "state": "COMMENTED"}, {"id": 202, "state": "PENDING"}])
+            return _FakeResp({"id": 202, "state": "COMMENTED"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk",
+                "42",
+                "ghs-secret-token",
+                "Hit max_input_tokens",
+                {"prompt_token_count": 500000},
+            )
+
+        self.assertEqual(outcome, "submitted_pending")
+        self.assertEqual(len(requests_made), 2)
+        self.assertEqual(requests_made[0][0], "GET")
+        self.assertIn("/repos/rsamborski/run-agy-sdk/pulls/42/reviews", requests_made[0][1])
+        self.assertEqual(requests_made[1][0], "POST")
+        self.assertTrue(requests_made[1][1].endswith("/pulls/42/reviews/202/events"))
+        self.assertEqual(requests_made[1][2]["event"], "COMMENT")
+        self.assertIn("Hit max_input_tokens", requests_made[1][2]["body"])
+        self.assertIn("500000", requests_made[1][2]["body"])
+
+    def test_post_budget_cap_fallback_review_creates_comment_review_when_no_pending(self):
+        requests_made: list[tuple[str, str, dict | None]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: object) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            requests_made.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": 101, "state": "COMMENTED"}])
+            return _FakeResp({"id": 303, "state": "COMMENTED"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk",
+                "42",
+                "ghs-secret-token",
+                "Empty final response",
+                {},
+            )
+
+        self.assertEqual(outcome, "created_comment_review")
+        self.assertEqual(len(requests_made), 2)
+        self.assertTrue(requests_made[1][1].endswith("/pulls/42/reviews"))
+        self.assertEqual(requests_made[1][2]["event"], "COMMENT")
+        self.assertIn("Empty final response", requests_made[1][2]["body"])
+
+    def test_post_budget_cap_fallback_review_skips_invalid_inputs_and_handles_errors(self):
+        invalid_cases = [
+            ("missing_repo", "", "42", "tok"),
+            ("bad_repo_format", "no-slash", "42", "tok"),
+            ("traversal_repo", "../evil/repo", "42", "tok"),
+            ("non_digit_pr", "rsamborski/run-agy-sdk", "42abc", "tok"),
+            ("empty_token", "rsamborski/run-agy-sdk", "42", ""),
+        ]
+        for name, repo, pr, tok in invalid_cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    run_agent.post_budget_cap_fallback_review(repo, pr, tok, "warn", {}),
+                    "skipped",
+                )
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=OSError("network down")),
+            redirect_stderr(stderr_buf),
+        ):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk", "42", "ghs-NEVER-LEAK", "warn", {}
+            )
+        self.assertEqual(outcome, "failed")
+        self.assertIn("::warning::", stderr_buf.getvalue())
+        self.assertNotIn("ghs-NEVER-LEAK", stderr_buf.getvalue())
 
 
 class TestWorkflowSecurityInvariants(unittest.TestCase):

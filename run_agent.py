@@ -22,6 +22,8 @@ import re
 import secrets
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 from typing import Any
 
@@ -767,6 +769,119 @@ def detect_budget_cap_warning(
     return None
 
 
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _is_review_submission_tool_call(tool_name: str, tool_args: Any) -> bool:
+    """Return True if a tool call submits a GitHub pull request review."""
+    if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+        return False
+    base_tool = tool_name.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+    if base_tool == "call_mcp_tool":
+        raw_inner = tool_args.get("ToolName") or tool_args.get("tool_name")
+        if not isinstance(raw_inner, str):
+            return False
+        base_tool = raw_inner.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+    if base_tool not in {"pull_request_review_write", "submit_pending_pull_request_review"}:
+        return False
+    if base_tool == "submit_pending_pull_request_review":
+        return True
+    payloads = [tool_args]
+    for wrapper_key in ("Arguments", "arguments"):
+        nested = tool_args.get(wrapper_key)
+        if isinstance(nested, dict):
+            payloads.append(nested)
+    for payload in payloads:
+        method = str(payload.get("method") or "").strip().lower()
+        event = str(payload.get("event") or "").strip()
+        if method == "submit_pending" or bool(event):
+            return True
+    return False
+
+
+def post_budget_cap_fallback_review(
+    repository: str,
+    pr_number: str,
+    github_token: str,
+    cap_warning: str,
+    stats: dict[str, Any],
+    *,
+    api_base_url: str = "https://api.github.com",
+) -> str:
+    """Submit an open PENDING review or post a COMMENT review when a review hits budget cap."""
+    repo_clean = (repository or "").strip()
+    pr_clean = (pr_number or "").strip()
+    token_clean = (github_token or "").strip()
+    if (
+        not _GITHUB_REPO_RE.fullmatch(repo_clean)
+        or not pr_clean.isdigit()
+        or not token_clean
+    ):
+        return "skipped"
+
+    stats_json = json.dumps(stats or {}, sort_keys=True, allow_nan=False)
+    body = (
+        "## ⚠️ Antigravity Review Incomplete (Budget Limit Reached)\n\n"
+        f"{cap_warning}\n\n"
+        f"**Execution stats:** `{stats_json}`"
+    )
+    headers = {
+        "Authorization": f"Bearer {token_clean}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "run-agy-sdk",
+    }
+    base = api_base_url.rstrip("/")
+    reviews_url = f"{base}/repos/{repo_clean}/pulls/{pr_clean}/reviews"
+
+    try:
+        list_req = urllib.request.Request(
+            f"{reviews_url}?per_page=100", headers=headers, method="GET"
+        )
+        with urllib.request.urlopen(list_req, timeout=15) as resp:
+            reviews = json.loads(resp.read().decode("utf-8"))
+
+        pending_id: int | None = None
+        if isinstance(reviews, list):
+            for rev in reviews:
+                if (
+                    isinstance(rev, dict)
+                    and str(rev.get("state") or "").upper() == "PENDING"
+                    and isinstance(rev.get("id"), int)
+                    and not isinstance(rev.get("id"), bool)
+                ):
+                    pending_id = rev["id"]
+
+        payload_bytes = json.dumps({"event": "COMMENT", "body": body}).encode("utf-8")
+        post_headers = {**headers, "Content-Type": "application/json"}
+        if pending_id is not None:
+            submit_req = urllib.request.Request(
+                f"{reviews_url}/{pending_id}/events",
+                data=payload_bytes,
+                headers=post_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(submit_req, timeout=15):
+                pass
+            return "submitted_pending"
+
+        create_req = urllib.request.Request(
+            reviews_url,
+            data=payload_bytes,
+            headers=post_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(create_req, timeout=15):
+            pass
+        return "created_comment_review"
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        print(
+            f"::warning::Failed to post budget-cap fallback PR review: {type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return "failed"
+
+
 async def main() -> None:
     if not _HAS_ANTIGRAVITY_SDK:
         print(
@@ -1056,12 +1171,17 @@ async def main() -> None:
             *enabled_mcp_tools,
         }
 
+        review_submitted = False
+
         @hooks.pre_tool_call_decide
         async def security_guard_hook(data: types.ToolCall) -> types.HookResult:
+            nonlocal review_submitted
             try:
+                t_name = getattr(data, "name", "") or ""
+                t_args = getattr(data, "args", None)
                 allowed, reason = validate_tool_call(
-                    getattr(data, "name", "") or "",
-                    getattr(data, "args", None),
+                    t_name,
+                    t_args,
                     workspace_real=workspace_real,
                     is_restricted_mode=is_restricted_mode,
                     allowed_restricted_tools=allowed_restricted_tools,
@@ -1072,6 +1192,8 @@ async def main() -> None:
                 if not allowed:
                     print(f"[SECURITY] {reason}", file=sys.stderr)
                     return types.HookResult(allow=False)
+                if _is_review_submission_tool_call(t_name, t_args):
+                    review_submitted = True
                 return types.HookResult(allow=True)
             except Exception as exc:
                 print(
@@ -1129,6 +1251,14 @@ async def main() -> None:
             )
             if cap_warning:
                 print(f"::warning::{cap_warning}", file=sys.stderr)
+                if is_review_mode and not review_submitted:
+                    post_budget_cap_fallback_review(
+                        repository,
+                        pr_number,
+                        github_token,
+                        cap_warning,
+                        execution_stats,
+                    )
 
             if github_output_path:
                 try:
