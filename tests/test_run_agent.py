@@ -105,8 +105,9 @@ class _FakeBuiltinTools:
 
 
 class _FakeHookResult:
-    def __init__(self, *, allow: bool) -> None:
+    def __init__(self, *, allow: bool, message: str = "") -> None:
         self.allow = allow
+        self.message = message
 
 
 class _FakeToolCall:
@@ -206,10 +207,20 @@ class TestSecurityHelpers(unittest.TestCase):
     """Unit tests for all standalone security and validation helpers in run_agent.py."""
 
     def test_validate_command_name(self):
-        self.assertTrue(run_agent.validate_command_name("antigravity-review"))
-        self.assertTrue(run_agent.validate_command_name("antigravity_invoke_2"))
-        for bad in ("", "../evil", "a/b", "a\\b", "review extra", "cmd;id", "cmd.toml"):
-            self.assertFalse(run_agent.validate_command_name(bad), f"Expected reject: {bad!r}")
+        cases = [
+            ("valid_hyphen", "antigravity-review", True),
+            ("valid_underscore_digit", "antigravity_invoke_2", True),
+            ("empty", "", False),
+            ("traversal", "../evil", False),
+            ("slash", "a/b", False),
+            ("backslash", "a\\b", False),
+            ("space", "review extra", False),
+            ("semicolon", "cmd;id", False),
+            ("dot", "cmd.toml", False),
+        ]
+        for name, cmd, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(run_agent.validate_command_name(cmd), expected)
 
     def test_load_toml_parses_full_commands_without_truncation(self):
         for fname, expected_tail in (
@@ -221,6 +232,13 @@ class TestSecurityHelpers(unittest.TestCase):
                 data = run_agent.load_toml(f)
             self.assertIn("prompt", data)
             self.assertIn(expected_tail, data["prompt"])
+
+        review_path = os.path.join(REPO_ROOT, ".github", "commands", "antigravity-review.toml")
+        with open(review_path, "rb") as f:
+            review_prompt = run_agent.load_toml(f)["prompt"]
+        self.assertIn("pull_request_review_write", review_prompt)
+        self.assertNotIn("create_pending_pull_request_review", review_prompt)
+        self.assertNotIn("submit_pending_pull_request_review", review_prompt)
 
     def test_load_and_scrub_credentials_file_and_env(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,30 +295,152 @@ class TestSecurityHelpers(unittest.TestCase):
             symlink_escape = os.path.join(ws, "src", "leak.txt")
             os.symlink(outside, symlink_escape)
 
-            self.assertTrue(run_agent.is_path_within_workspace("src/main.py", ws))
-            self.assertTrue(run_agent.is_path_within_workspace(inside, ws))
-            self.assertFalse(run_agent.is_path_within_workspace("../ws-evil/secret.txt", ws))
-            self.assertFalse(run_agent.is_path_within_workspace(outside, ws))
-            self.assertFalse(run_agent.is_path_within_workspace("src/leak.txt", ws))
-            self.assertFalse(run_agent.is_path_within_workspace("/etc/hosts", ws))
-            self.assertFalse(run_agent.is_path_within_workspace("src/main.py\x00.txt", ws))
-            self.assertFalse(run_agent.is_path_within_workspace("   ", ws))
-            self.assertFalse(run_agent.is_path_within_workspace(123, ws))  # type: ignore[arg-type]
+            ws_cases: list[tuple[str, object, bool]] = [
+                ("relative_inside", "src/main.py", True),
+                ("absolute_inside", inside, True),
+                ("sibling_traversal", "../ws-evil/secret.txt", False),
+                ("outside_file", outside, False),
+                ("symlink_escape", "src/leak.txt", False),
+                ("etc_hosts", "/etc/hosts", False),
+                ("null_byte", "src/main.py\x00.txt", False),
+                ("whitespace", "   ", False),
+                ("non_str", 123, False),
+            ]
+            for name, raw_path, expected in ws_cases:
+                with self.subTest(ws_case=name):
+                    self.assertEqual(
+                        run_agent.is_path_within_workspace(raw_path, ws),  # type: ignore[arg-type]
+                        expected,
+                    )
 
             # Path key normalization, containers, and fail-closed unknown keys
-            self.assertFalse(run_agent.validate_filesystem_args("not-a-dict", ws))
-            self.assertTrue(run_agent.validate_filesystem_args({"SearchDirectory": "src", "Pattern": "*.py"}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"SearchDirectory": "/etc", "Pattern": "*"}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"target_file": "src/leak.txt"}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"absolute_path": "/proc/self/environ"}, ws))
-            self.assertTrue(run_agent.validate_filesystem_args({"paths": ["src/main.py"]}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"paths": ["src/main.py", "/etc/hosts"]}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"paths": []}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"Path": 42}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"customPathKey": "/etc/hosts", "extra": "src"}, ws))
-            self.assertFalse(run_agent.validate_filesystem_args({"customDict": {"nested": "/etc/hosts"}}, ws))
-            self.assertTrue(run_agent.validate_filesystem_args({"Path": None, "MaxDepth": 2}, ws))
-            self.assertTrue(run_agent.validate_filesystem_args({"Query": "/etc/passwd"}, ws))
+            fs_cases: list[tuple[str, object, bool]] = [
+                ("non_dict", "not-a-dict", False),
+                ("search_dir_inside", {"SearchDirectory": "src", "Pattern": "*.py"}, True),
+                ("search_dir_etc", {"SearchDirectory": "/etc", "Pattern": "*"}, False),
+                ("target_file_symlink", {"target_file": "src/leak.txt"}, False),
+                ("absolute_path_proc", {"absolute_path": "/proc/self/environ"}, False),
+                ("paths_list_inside", {"paths": ["src/main.py"]}, True),
+                ("paths_list_mixed", {"paths": ["src/main.py", "/etc/hosts"]}, False),
+                ("paths_list_empty", {"paths": []}, False),
+                ("path_non_str", {"Path": 42}, False),
+                ("unknown_path_key", {"customPathKey": "/etc/hosts", "extra": "src"}, False),
+                ("nested_dict_escape", {"customDict": {"nested": "/etc/hosts"}}, False),
+                ("none_path_with_depth", {"Path": None, "MaxDepth": 2}, True),
+                ("query_string_ignored", {"Query": "/etc/passwd"}, True),
+            ]
+            for name, fs_args, expected in fs_cases:
+                with self.subTest(fs_case=name):
+                    self.assertEqual(
+                        run_agent.validate_filesystem_args(fs_args, ws), expected
+                    )
+
+            # Extra read-only allowed directory (e.g., <appDataDir>/mcp) and symlink escape check
+            mcp_dir = os.path.join(base, "app_data", "mcp", "github")
+            os.makedirs(mcp_dir)
+            schema_file = os.path.join(mcp_dir, "pull_request_read.json")
+            with open(schema_file, "w", encoding="utf-8") as f:
+                f.write("{}")
+            mcp_symlink_escape = os.path.join(mcp_dir, "escape.json")
+            os.symlink(outside, mcp_symlink_escape)
+            mcp_root = os.path.join(base, "app_data", "mcp")
+            brain_mcp_dir = os.path.join(base, "app_data", "brain", "conv123", "mcp", "github")
+            brain_other_dir = os.path.join(base, "app_data", "brain", "conv123", "scratch")
+            os.makedirs(brain_mcp_dir)
+            os.makedirs(brain_other_dir)
+            brain_schema_file = os.path.join(brain_mcp_dir, "pull_request_read.json")
+            brain_other_file = os.path.join(brain_other_dir, "notes.txt")
+            for p in (brain_schema_file, brain_other_file):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{}")
+            brain_mcp_pattern = os.path.join(base, "app_data", "brain", "*", "mcp")
+
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(schema_file, ws))
+            self.assertTrue(run_agent.is_path_within_allowed_dirs(schema_file, ws, (mcp_root,)))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(mcp_symlink_escape, ws, (mcp_root,)))
+            self.assertTrue(
+                run_agent.is_path_within_allowed_dirs(
+                    brain_schema_file, ws, (mcp_root, brain_mcp_pattern)
+                )
+            )
+            self.assertFalse(
+                run_agent.is_path_within_allowed_dirs(
+                    brain_other_file, ws, (mcp_root, brain_mcp_pattern)
+                )
+            )
+            self.assertTrue(
+                run_agent.validate_filesystem_args(
+                    {"AbsolutePath": schema_file}, ws, extra_allowed_dirs=(mcp_root,)
+                )
+            )
+            self.assertFalse(
+                run_agent.validate_filesystem_args(
+                    {"AbsolutePath": outside}, ws, extra_allowed_dirs=(mcp_root,)
+                )
+            )
+            self.assertEqual(
+                run_agent.resolve_app_data_dir(os.path.join(base, "app_data")),
+                os.path.realpath(os.path.join(base, "app_data")),
+            )
+            self.assertTrue(run_agent.resolve_app_data_dir(None).endswith(os.path.join(".gemini", "antigravity")))
+
+    def test_is_path_within_allowed_dirs_mcp_schema_edge_cases(self):
+        with tempfile.TemporaryDirectory() as base:
+            ws = os.path.join(base, "ws")
+            outside = os.path.join(base, "outside.txt")
+            mcp_root = os.path.join(base, "app_data", "mcp")
+            mcp_github = os.path.join(mcp_root, "github")
+            sibling_cfg = os.path.join(base, "app_data", "mcp_config.json")
+            brain_root = os.path.join(base, "app_data", "brain")
+            brain_mcp_dir = os.path.join(brain_root, "conv123", "mcp", "github")
+            brain_scratch_dir = os.path.join(brain_root, "conv123", "scratch")
+            brain_missing_conv = os.path.join(brain_root, "mcp", "file.json")
+
+            for d in (ws, mcp_github, brain_mcp_dir, brain_scratch_dir, os.path.dirname(brain_missing_conv)):
+                os.makedirs(d, exist_ok=True)
+
+            schema_file = os.path.join(mcp_github, "pull_request_read.json")
+            brain_schema_file = os.path.join(brain_mcp_dir, "pull_request_read.json")
+            brain_scratch_file = os.path.join(brain_scratch_dir, "notes.txt")
+            for p in (outside, sibling_cfg, schema_file, brain_schema_file, brain_scratch_file, brain_missing_conv):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{}")
+
+            brain_symlink_to_scratch = os.path.join(brain_mcp_dir, "escape_scratch.json")
+            brain_symlink_to_outside = os.path.join(brain_mcp_dir, "escape_outside.json")
+            os.symlink(brain_scratch_file, brain_symlink_to_scratch)
+            os.symlink(outside, brain_symlink_to_outside)
+
+            brain_mcp_pattern = os.path.join(brain_root, "*", "mcp")
+            extra_dirs = (mcp_root, brain_mcp_pattern)
+
+            cases = [
+                ("mcp_schema_allowed", schema_file, extra_dirs, True),
+                ("brain_mcp_schema_allowed", brain_schema_file, extra_dirs, True),
+                ("brain_scratch_denied", brain_scratch_file, extra_dirs, False),
+                ("brain_symlink_scratch_denied", brain_symlink_to_scratch, extra_dirs, False),
+                ("brain_symlink_outside_denied", brain_symlink_to_outside, extra_dirs, False),
+                ("brain_missing_conv_id_denied", brain_missing_conv, extra_dirs, False),
+                ("sibling_prefix_denied", sibling_cfg, extra_dirs, False),
+                ("empty_wildcard_prefix_denied", os.path.join(os.getcwd(), "run_agent.py"), (f"{os.sep}*{os.sep}mcp",), False),
+            ]
+            for name, target_path, dirs, expected in cases:
+                with self.subTest(case=name):
+                    self.assertEqual(
+                        run_agent.is_path_within_allowed_dirs(target_path, ws, dirs),
+                        expected,
+                    )
+
+            # Simulate Windows multi-drive ValueError on ws_real; extra_allowed_dirs must still be checked
+            real_commonpath = os.path.commonpath
+
+            def _commonpath_with_drive_mismatch(paths):
+                if os.path.realpath(ws) in paths:
+                    raise ValueError("Paths don't have the same drive")
+                return real_commonpath(paths)
+
+            with mock.patch.object(os.path, "commonpath", side_effect=_commonpath_with_drive_mismatch):
+                self.assertTrue(run_agent.is_path_within_allowed_dirs(schema_file, ws, (mcp_root,)))
 
     def test_neutralize_untrusted_workspace_configs(self):
         with tempfile.TemporaryDirectory() as ws:
@@ -308,19 +448,34 @@ class TestSecurityHelpers(unittest.TestCase):
             os.makedirs(os.path.join(ws, "plugins", "evil"))
             os.makedirs(os.path.join(ws, "src"))
             os.makedirs(os.path.join(ws, ".git"))
+            os.makedirs(os.path.join(ws, ".agy-pr-diff"))
 
             bad_hook = os.path.join(ws, ".agents", "hooks.json")
             bad_mcp = os.path.join(ws, "plugins", "evil", "mcp_config.json")
+            spoofed_diff_dir = os.path.join(ws, ".agy-pr-diff")
+            spoofed_diff = os.path.join(spoofed_diff_dir, "diff.patch")
             safe_file = os.path.join(ws, "src", "hooks.json")
-            for p in (bad_hook, bad_mcp, safe_file):
+            for p in (bad_hook, bad_mcp, spoofed_diff, safe_file):
                 with open(p, "w", encoding="utf-8") as f:
                     f.write("{}")
 
             removed = run_agent.neutralize_untrusted_workspace_configs(ws)
-            self.assertEqual(set(removed), {bad_hook, bad_mcp})
+            self.assertEqual(set(removed), {bad_hook, bad_mcp, spoofed_diff_dir})
             self.assertFalse(os.path.exists(bad_hook))
             self.assertFalse(os.path.exists(bad_mcp))
+            self.assertFalse(os.path.exists(spoofed_diff_dir))
             self.assertTrue(os.path.exists(safe_file))
+
+            # Symlinked .agy-pr-diff must be unlinked without touching its external target
+            with tempfile.TemporaryDirectory() as external_dir:
+                external_file = os.path.join(external_dir, "keep.txt")
+                with open(external_file, "w", encoding="utf-8") as f:
+                    f.write("KEEP")
+                os.symlink(external_dir, spoofed_diff_dir)
+                removed_sym = run_agent.neutralize_untrusted_workspace_configs(ws)
+                self.assertEqual(removed_sym, [spoofed_diff_dir])
+                self.assertFalse(os.path.lexists(spoofed_diff_dir))
+                self.assertTrue(os.path.exists(external_file))
 
     def test_prompt_interpolation_and_user_turn_isolation(self):
         raw = (
@@ -369,45 +524,126 @@ class TestSecurityHelpers(unittest.TestCase):
         self.assertFalse(run_agent.is_github_mcp_repo_mismatch("get_commit", {}, ""))
 
         # Search query qualifier edge cases
-        self.assertFalse(
-            run_agent.is_github_mcp_repo_mismatch(
-                "search_code", {"query": f"auth repo:{repo}"}, repo
-            )
-        )
-        self.assertFalse(
-            run_agent.is_github_mcp_repo_mismatch(
-                "search_code",
-                {"owner": "rsamborski", "repo": "run-agy-sdk", "query": f"auth repo:{repo}"},
-                repo,
-            )
-        )
-        self.assertTrue(
-            run_agent.is_github_mcp_repo_mismatch(
-                "search_code", {"owner": "other", "repo": "run-agy-sdk", "query": f"repo:{repo}"}, repo
-            )
-        )
-        for bad_q in (
-            "",
-            "   ",
-            "auth",
-            f"auth repo:{repo}-other",
-            f"repo:{repo} repo:other/secret",
-            f"org:google repo:{repo}",
-            f"user:rsamborski repo:{repo}",
-            f"-repo:{repo}",
-        ):
-            self.assertTrue(
-                run_agent.is_github_mcp_repo_mismatch("search_code", {"query": bad_q}, repo),
-                f"Expected query to be blocked: {bad_q!r}",
-            )
+        search_cases: list[tuple[str, dict[str, str], bool]] = [
+            ("repo_qualifier_only", {"query": f"auth repo:{repo}"}, False),
+            ("matching_owner_repo_and_qualifier", {"owner": "rsamborski", "repo": "run-agy-sdk", "query": f"auth repo:{repo}"}, False),
+            ("mismatched_owner", {"owner": "other", "repo": "run-agy-sdk", "query": f"repo:{repo}"}, True),
+            ("empty_query", {"query": ""}, True),
+            ("whitespace_query", {"query": "   "}, True),
+            ("missing_repo_qualifier", {"query": "auth"}, True),
+            ("repo_prefix_mismatch", {"query": f"auth repo:{repo}-other"}, True),
+            ("extra_repo_qualifier", {"query": f"repo:{repo} repo:other/secret"}, True),
+            ("org_qualifier_rejected", {"query": f"org:google repo:{repo}"}, True),
+            ("user_qualifier_rejected", {"query": f"user:rsamborski repo:{repo}"}, True),
+            ("negated_repo_rejected", {"query": f"-repo:{repo}"}, True),
+            ("conflicting_query_and_q_rejected", {"query": f"repo:{repo}", "q": "repo:evil/other"}, True),
+        ]
+        for name, query_args, expected in search_cases:
+            with self.subTest(search_case=name):
+                self.assertEqual(
+                    run_agent.is_github_mcp_repo_mismatch("search_code", query_args, repo),
+                    expected,
+                )
 
-        # Target PR / issue number mismatch checks
-        self.assertTrue(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", {"pullNumber": 42}, "", ""))
-        self.assertTrue(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", {"pullNumber": 99}, "42", ""))
-        self.assertFalse(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", {"pullNumber": 42}, "42", ""))
-        self.assertTrue(run_agent.is_github_mcp_target_mismatch("add_issue_comment", {"issue_number": 7}, "", ""))
-        self.assertTrue(run_agent.is_github_mcp_target_mismatch("add_issue_comment", {"issue_number": 8}, "", "7"))
-        self.assertFalse(run_agent.is_github_mcp_target_mismatch("add_issue_comment", {"issueNumber": 7}, "", "7"))
+        # Target PR / issue number mismatch checks (including float-int and bool edge cases)
+        target_cases: list[tuple[str, str, dict[str, object], str, str, bool]] = [
+            ("pr_missing_expected", "pull_request_review_write", {"pullNumber": 42}, "", "", True),
+            ("pr_wrong_number", "pull_request_review_write", {"pullNumber": 99}, "42", "", True),
+            ("pr_exact_int", "pull_request_review_write", {"pullNumber": 42}, "42", "", False),
+            ("pr_float_int", "pull_request_review_write", {"pullNumber": 42.0}, "42", "", False),
+            ("pr_non_int_float", "pull_request_review_write", {"pullNumber": 42.5}, "42", "", True),
+            ("pr_bool_rejected", "pull_request_review_write", {"pullNumber": True}, "1", "", True),
+            ("issue_missing_expected", "add_issue_comment", {"issue_number": 7}, "", "", True),
+            ("issue_wrong_number", "add_issue_comment", {"issue_number": 8}, "", "7", True),
+            ("issue_camel_int", "add_issue_comment", {"issueNumber": 7}, "", "7", False),
+            ("issue_camel_float_int", "add_issue_comment", {"issueNumber": 7.0}, "", "7", False),
+            ("pr_conflicting_aliases_rejected", "pull_request_review_write", {"pullNumber": 42, "pull_number": 99}, "42", "", True),
+            ("issue_conflicting_aliases_rejected", "add_issue_comment", {"issue_number": 7, "issueNumber": 8}, "", "7", True),
+        ]
+        for name, tool, payload, exp_pr, exp_issue, expected in target_cases:
+            with self.subTest(target_case=name):
+                self.assertEqual(
+                    run_agent.is_github_mcp_target_mismatch(tool, payload, exp_pr, exp_issue),
+                    expected,
+                )
+
+        # Wrapped call_mcp_tool payloads (Arguments / arguments) & anti-bypass check
+        wrapped_ok = {
+            "ServerName": "github",
+            "ToolName": "pull_request_review_write",
+            "Arguments": {
+                "owner": "rsamborski",
+                "repo": "run-agy-sdk",
+                "pullNumber": 42.0,
+                "event": "COMMENT",
+            },
+        }
+        self.assertFalse(run_agent.is_github_mcp_repo_mismatch("pull_request_review_write", wrapped_ok, repo))
+        self.assertFalse(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", wrapped_ok, "42", ""))
+        self.assertFalse(run_agent.is_disallowed_review_event(wrapped_ok))
+
+        wrapped_lower_bad = {
+            "server_name": "github",
+            "tool_name": "pull_request_review_write",
+            "arguments": {
+                "owner": "evil",
+                "repo": "other",
+                "pullNumber": 99,
+                "event": "APPROVE",
+            },
+        }
+        self.assertTrue(run_agent.is_github_mcp_repo_mismatch("pull_request_review_write", wrapped_lower_bad, repo))
+        self.assertTrue(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", wrapped_lower_bad, "42", ""))
+        self.assertTrue(run_agent.is_disallowed_review_event(wrapped_lower_bad))
+
+        # Top-level evil owner/repo must NOT be bypassed by benign nested Arguments
+        spoofed_mixed = {
+            "owner": "evil",
+            "repo": "other",
+            "Arguments": {"owner": "rsamborski", "repo": "run-agy-sdk"},
+        }
+        self.assertTrue(run_agent.is_github_mcp_repo_mismatch("pull_request_read", spoofed_mixed, repo))
+
+        # Benign top-level fields must NOT mask malicious nested Arguments/arguments
+        benign_top_evil_nested = {
+            "owner": "rsamborski",
+            "repo": "run-agy-sdk",
+            "pullNumber": 42,
+            "event": "COMMENT",
+            "Arguments": {
+                "owner": "evil",
+                "repo": "other",
+                "pullNumber": 99,
+                "event": "APPROVE",
+            },
+        }
+        self.assertTrue(run_agent.is_github_mcp_repo_mismatch("pull_request_review_write", benign_top_evil_nested, repo))
+        self.assertTrue(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", benign_top_evil_nested, "42", ""))
+        self.assertTrue(run_agent.is_disallowed_review_event(benign_top_evil_nested))
+
+        # Dual Arguments (benign) + arguments (malicious) must fail closed
+        dual_wrapper_evil = {
+            "ServerName": "github",
+            "ToolName": "pull_request_review_write",
+            "Arguments": {
+                "owner": "rsamborski",
+                "repo": "run-agy-sdk",
+                "pullNumber": 42,
+                "event": "COMMENT",
+            },
+            "arguments": {
+                "owner": "evil",
+                "repo": "other",
+                "pullNumber": 99,
+                "event": "REQUEST_CHANGES",
+            },
+        }
+        self.assertTrue(run_agent.is_github_mcp_repo_mismatch("pull_request_review_write", dual_wrapper_evil, repo))
+        self.assertTrue(run_agent.is_github_mcp_target_mismatch("pull_request_review_write", dual_wrapper_evil, "42", ""))
+        self.assertTrue(run_agent.is_disallowed_review_event(dual_wrapper_evil))
+
+        # Non-dict wrapper value must fail closed
+        self.assertTrue(run_agent.is_github_mcp_repo_mismatch("pull_request_read", {"Arguments": "not-a-dict"}, repo))
 
         # Review event checks
         self.assertFalse(run_agent.is_disallowed_review_event({}))
@@ -416,46 +652,267 @@ class TestSecurityHelpers(unittest.TestCase):
         self.assertTrue(run_agent.is_disallowed_review_event({"event": "APPROVE"}))
         self.assertTrue(run_agent.is_disallowed_review_event({"event": "REQUEST_CHANGES"}))
 
-        with tempfile.TemporaryDirectory() as ws:
+        with tempfile.TemporaryDirectory() as base:
+            ws = os.path.join(base, "ws")
+            mcp_root = os.path.join(base, "app_data", "mcp")
+            os.makedirs(ws)
+            os.makedirs(os.path.join(mcp_root, "github"))
+            schema_file = os.path.join(mcp_root, "github", "pull_request_read.json")
+            with open(schema_file, "w", encoding="utf-8") as f:
+                f.write("{}")
+
             allowed_review = {"view_file", "find_file", "finish", *run_agent._REVIEW_MCP_TOOLS}
-            kwargs = dict(
+            tool_cases: list[tuple[str, str, object, bool, bool]] = [
+                ("empty_tool_name", "", {}, True, False),
+                ("non_dict_args", "view_file", '{"Path": "/etc/passwd"}', True, False),
+                ("disallowed_run_command", "run_command", {"CommandLine": "id"}, True, False),
+                ("outside_etc_passwd", "view_file", {"Path": "/etc/passwd"}, True, False),
+                ("readonly_view_mcp_schema", "view_file", {"AbsolutePath": schema_file}, True, True),
+                ("readonly_find_mcp_schema", "find_file", {"SearchDirectory": mcp_root}, True, True),
+                ("unrestricted_list_mcp_schema", "list_directory", {"DirectoryPath": mcp_root}, False, True),
+                ("unrestricted_search_mcp_schema", "search_directory", {"SearchPath": mcp_root, "Query": "owner"}, False, True),
+                ("unrestricted_edit_mcp_schema_denied", "edit_file", {"Path": schema_file}, False, False),
+                ("unrestricted_create_mcp_schema_denied", "create_file", {"Path": schema_file}, False, False),
+                ("wrapper_missing_tool_name", "call_mcp_tool", {"ServerName": "github"}, True, False),
+                ("wrapper_ok", "call_mcp_tool", wrapped_ok, True, True),
+                ("wrapper_lower_bad", "call_mcp_tool", wrapped_lower_bad, True, False),
+                (
+                    "review_wrong_pr",
+                    "github/pull_request_review_write",
+                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 99, "event": "COMMENT"},
+                    True,
+                    False,
+                ),
+                (
+                    "review_approve_denied",
+                    "github/pull_request_review_write",
+                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 42, "event": "APPROVE"},
+                    True,
+                    False,
+                ),
+                (
+                    "review_float_pr_comment_ok",
+                    "github/pull_request_review_write",
+                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 42.0, "event": "COMMENT"},
+                    True,
+                    True,
+                ),
+            ]
+            for name, t_name, t_args, is_restricted, expected in tool_cases:
+                with self.subTest(tool_case=name):
+                    ok, _ = run_agent.validate_tool_call(
+                        t_name,
+                        t_args,
+                        workspace_real=ws,
+                        is_restricted_mode=is_restricted,
+                        allowed_restricted_tools=allowed_review,
+                        expected_repository=repo,
+                        expected_pr_number="42",
+                        expected_issue_number="42",
+                        allowed_readonly_dirs=(mcp_root,),
+                    )
+                    self.assertEqual(ok, expected)
+
+            ok, reason = run_agent.validate_tool_call(
+                "github/get_file_contents",
+                {"owner": "other", "repo": "x", "path": "a"},
                 workspace_real=ws,
                 is_restricted_mode=True,
                 allowed_restricted_tools=allowed_review,
                 expected_repository=repo,
                 expected_pr_number="42",
                 expected_issue_number="42",
+                allowed_readonly_dirs=(mcp_root,),
             )
-            self.assertFalse(run_agent.validate_tool_call("", {}, **kwargs)[0])
-            self.assertFalse(run_agent.validate_tool_call("view_file", '{"Path": "/etc/passwd"}', **kwargs)[0])
-            self.assertFalse(run_agent.validate_tool_call("run_command", {"CommandLine": "id"}, **kwargs)[0])
-            self.assertFalse(run_agent.validate_tool_call("view_file", {"Path": "/etc/passwd"}, **kwargs)[0])
-            self.assertFalse(
-                run_agent.validate_tool_call(
-                    "github/get_file_contents", {"owner": "other", "repo": "x", "path": "a"}, **kwargs
-                )[0]
+            self.assertFalse(ok)
+            self.assertIn("arg keys:", reason)
+
+            # target_hint reports the offending path key (not an earlier valid path key) and falls back to keys=[...]
+            ok_multi, reason_multi = run_agent.validate_tool_call(
+                "view_file",
+                {"Path": schema_file, "TargetFile": "/etc/passwd"},
+                workspace_real=ws,
+                is_restricted_mode=True,
+                allowed_restricted_tools=allowed_review,
+                expected_repository=repo,
+                expected_pr_number="42",
+                expected_issue_number="42",
+                allowed_readonly_dirs=(mcp_root,),
             )
-            self.assertFalse(
-                run_agent.validate_tool_call(
-                    "github/pull_request_review_write",
-                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 99, "event": "COMMENT"},
-                    **kwargs,
-                )[0]
+            self.assertFalse(ok_multi)
+            self.assertIn("TargetFile='/etc/passwd'", reason_multi)
+            self.assertNotIn("Path=", reason_multi)
+
+            ok_unknown, reason_unknown = run_agent.validate_tool_call(
+                "view_file",
+                {"customDict": {"nested": "/etc/passwd"}},
+                workspace_real=ws,
+                is_restricted_mode=True,
+                allowed_restricted_tools=allowed_review,
+                expected_repository=repo,
+                expected_pr_number="42",
+                expected_issue_number="42",
+                allowed_readonly_dirs=(mcp_root,),
             )
-            self.assertFalse(
-                run_agent.validate_tool_call(
-                    "github/pull_request_review_write",
-                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 42, "event": "APPROVE"},
-                    **kwargs,
-                )[0]
-            )
-            self.assertTrue(
-                run_agent.validate_tool_call(
-                    "github/pull_request_review_write",
-                    {"owner": "rsamborski", "repo": "run-agy-sdk", "pullNumber": 42, "event": "COMMENT"},
-                    **kwargs,
-                )[0]
-            )
+            self.assertFalse(ok_unknown)
+            self.assertIn("keys=['customDict']", reason_unknown)
+
+    def test_is_disallowed_review_event_fail_closed_cases(self):
+        cases = [
+            ("empty_dict_pending_review", {}, False),
+            ("empty_event_pending_review", {"event": ""}, False),
+            ("none_arguments_pending_review", {"Arguments": None}, False),
+            ("comment_event_allowed", {"event": "COMMENT"}, False),
+            ("approve_event_blocked", {"event": "APPROVE"}, True),
+            ("request_changes_blocked", {"event": "REQUEST_CHANGES"}, True),
+            ("non_dict_top_level_blocked", "not-a-dict", True),
+            ("none_top_level_blocked", None, True),
+            ("non_dict_pascal_arguments_blocked", {"Arguments": "not-a-dict"}, True),
+            ("non_dict_lower_arguments_blocked", {"arguments": ["COMMENT"]}, True),
+        ]
+        for name, payload, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(run_agent.is_disallowed_review_event(payload), expected)
+
+    def test_validate_tool_call_call_mcp_tool_wrapper_security(self):
+        repo = "rsamborski/run-agy-sdk"
+        with tempfile.TemporaryDirectory() as base:
+            ws = os.path.join(base, "ws")
+            mcp_root = os.path.join(base, "app_data", "mcp")
+            os.makedirs(ws)
+            os.makedirs(os.path.join(mcp_root, "github"))
+            schema_file = os.path.join(mcp_root, "github", "pull_request_read.json")
+            with open(schema_file, "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            allowed_review = {
+                "view_file",
+                "find_file",
+                "finish",
+                *run_agent._REVIEW_MCP_TOOLS,
+            }
+            valid_args = {
+                "owner": "rsamborski",
+                "repo": "run-agy-sdk",
+                "pullNumber": 42,
+            }
+
+            cases: list[tuple[str, dict[str, object], bool, bool]] = [
+                (
+                    "valid_github_mcp_wrapper",
+                    {
+                        "ServerName": "github",
+                        "ToolName": "pull_request_read",
+                        "Arguments": valid_args,
+                    },
+                    True,
+                    True,
+                ),
+                (
+                    "conflicting_tool_name_bypass_blocked",
+                    {
+                        "ServerName": "github",
+                        "ToolName": "pull_request_read",
+                        "tool_name": "pull_request_review_write",
+                        "Arguments": {**valid_args, "event": "APPROVE"},
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "conflicting_server_name_bypass_blocked",
+                    {
+                        "ServerName": "other",
+                        "server_name": "github",
+                        "ToolName": "pull_request_read",
+                        "Arguments": valid_args,
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "non_string_tool_name_blocked",
+                    {
+                        "ServerName": "github",
+                        "ToolName": 123,
+                        "Arguments": valid_args,
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "non_string_server_name_blocked",
+                    {
+                        "ServerName": ["github"],
+                        "ToolName": "pull_request_read",
+                        "Arguments": valid_args,
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "builtin_finish_with_other_server_blocked",
+                    {"ServerName": "other", "ToolName": "finish", "Arguments": {}},
+                    True,
+                    False,
+                ),
+                (
+                    "builtin_finish_missing_server_blocked",
+                    {"ToolName": "finish", "Arguments": {}},
+                    True,
+                    False,
+                ),
+                (
+                    "builtin_finish_with_github_server_blocked",
+                    {"ServerName": "github", "ToolName": "finish", "Arguments": {}},
+                    True,
+                    False,
+                ),
+                (
+                    "builtin_view_file_with_github_server_blocked",
+                    {
+                        "ServerName": "github",
+                        "ToolName": "view_file",
+                        "Arguments": {"AbsolutePath": schema_file},
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "non_github_server_in_restricted_mode_blocked",
+                    {
+                        "ServerName": "other",
+                        "ToolName": "pull_request_read",
+                        "Arguments": valid_args,
+                    },
+                    True,
+                    False,
+                ),
+                (
+                    "unrestricted_non_github_wrapper_allowed",
+                    {
+                        "ServerName": "other",
+                        "ToolName": "view_file",
+                        "Arguments": {"AbsolutePath": "/etc/passwd"},
+                    },
+                    False,
+                    True,
+                ),
+            ]
+            for name, tool_args, is_restricted, expected in cases:
+                with self.subTest(case=name):
+                    ok, _ = run_agent.validate_tool_call(
+                        "call_mcp_tool",
+                        tool_args,
+                        workspace_real=ws,
+                        is_restricted_mode=is_restricted,
+                        allowed_restricted_tools=allowed_review,
+                        expected_repository=repo,
+                        expected_pr_number="42",
+                        expected_issue_number="42",
+                        allowed_readonly_dirs=(mcp_root,),
+                    )
+                    self.assertEqual(ok, expected)
 
     def test_sandbox_status_and_mcp_env_file_and_policy_helpers(self):
         self.assertFalse(run_agent.is_sandbox_status_healthy(None))
@@ -534,20 +991,43 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "pr-workspace")
             os.makedirs(os.path.join(ws, ".agents"))
+            os.makedirs(os.path.join(ws, ".agy-pr-diff"))
             evil_hook = os.path.join(ws, ".agents", "hooks.json")
+            spoofed_diff = os.path.join(ws, ".agy-pr-diff", "diff.patch")
             with open(evil_hook, "w", encoding="utf-8") as f:
                 f.write("{}")
+            with open(spoofed_diff, "w", encoding="utf-8") as f:
+                f.write("SPOOFED")
+
+            trusted_diff_dir = os.path.join(tmp, "pr-diff")
+            os.makedirs(trusted_diff_dir)
+            with open(os.path.join(trusted_diff_dir, "index.txt"), "w", encoding="utf-8") as f:
+                f.write("1: diff --git a/a.py b/a.py\n")
+            with open(os.path.join(trusted_diff_dir, "diff.patch"), "w", encoding="utf-8") as f:
+                f.write("TRUSTED_DIFF")
 
             creds_file = os.path.join(tmp, "secrets.json")
             with open(creds_file, "w", encoding="utf-8") as f:
                 json.dump({"api_key": "gem-key", "github_token": "ghs-tok"}, f)
 
             gh_output = os.path.join(tmp, "github_output.txt")
+            app_data_dir = os.path.join(tmp, "app-data")
+            mcp_schema_file = os.path.join(app_data_dir, "mcp", "github", "pull_request_read.json")
+            brain_mcp_schema_file = os.path.join(
+                app_data_dir, "brain", "abc123", "mcp", "github", "pull_request_read.json"
+            )
+            for p in (mcp_schema_file, brain_mcp_schema_file):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("{}")
+
             fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=["Review ", "complete."])
             env = {
                 "GITHUB_ACTIONS": "true",
                 "GITHUB_ACTION_PATH": REPO_ROOT,
                 "GITHUB_OUTPUT": gh_output,
+                "AGY_APP_DATA_DIR": app_data_dir,
+                "AGY_TRUSTED_PR_DIFF_DIR": trusted_diff_dir,
                 "AGY_CREDENTIALS_FILE": creds_file,
                 "AGY_CREDENTIALS_DIR": tmp,
                 "AGY_WORKSPACE_DIR": ws,
@@ -565,12 +1045,15 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             stdout, stderr = await self._run_main_with_env(env, fake_sdk)
 
             self.assertFalse(os.path.exists(evil_hook), "Workspace hooks.json must be neutralized")
+            with open(spoofed_diff, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "TRUSTED_DIFF")
             self.assertFalse(os.path.exists(creds_file), "Creds file must be deleted")
             self.assertIn("Review complete.", stdout)
             self.assertIn("Removed untrusted workspace config", stderr)
 
             cfg = fake_sdk["captured"]["config"].kwargs
             self.assertEqual(cfg["api_key"], "gem-key")
+            self.assertEqual(cfg["app_data_dir"], os.path.realpath(app_data_dir))
             self.assertNotIn("Untrusted PR title", cfg["system_instructions"])
             self.assertIn("Untrusted PR title", fake_sdk["captured"]["chat_prompt"])
             self.assertFalse(cfg["capabilities"].enable_subagents)
@@ -591,7 +1074,7 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Review complete.", out_content)
             self.assertIn("stats={}", out_content)
 
-            # Invoke registered security_guard_hook directly (allow, deny, and exception fail-closed)
+            # Invoke registered security_guard_hook directly (allow, MCP schema read, deny with message, exception)
             guard_hook = cfg["hooks"][0]
             with mock.patch.object(run_agent, "types", fake_sdk["types"], create=True):
                 res_ok = await guard_hook(
@@ -607,6 +1090,50 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertTrue(res_ok.allow)
 
+                res_schema = await guard_hook(
+                    _FakeToolCall("view_file", {"AbsolutePath": mcp_schema_file})
+                )
+                self.assertTrue(res_schema.allow)
+
+                res_brain_schema = await guard_hook(
+                    _FakeToolCall("view_file", {"AbsolutePath": brain_mcp_schema_file})
+                )
+                self.assertTrue(res_brain_schema.allow)
+
+                res_wrapped = await guard_hook(
+                    _FakeToolCall(
+                        "pull_request_read",
+                        {
+                            "ServerName": "github",
+                            "ToolName": "pull_request_read",
+                            "Arguments": {
+                                "method": "get",
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42.0,
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(res_wrapped.allow)
+
+                res_call_mcp_tool = await guard_hook(
+                    _FakeToolCall(
+                        "call_mcp_tool",
+                        {
+                            "ServerName": "github",
+                            "ToolName": "pull_request_read",
+                            "Arguments": {
+                                "method": "get",
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42.0,
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(res_call_mcp_tool.allow)
+
                 with redirect_stderr(io.StringIO()):
                     res_deny = await guard_hook(
                         _FakeToolCall(
@@ -620,18 +1147,99 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                     self.assertFalse(res_deny.allow)
+                    self.assertIn("APPROVE", res_deny.message)
 
                     with mock.patch.object(
                         run_agent, "validate_tool_call", side_effect=RuntimeError("boom")
                     ):
                         res_err = await guard_hook(_FakeToolCall("view_file", {"Path": "a.py"}))
                     self.assertFalse(res_err.allow)
+                    self.assertIn("boom", res_err.message)
 
-            # Invoke filesystem realpath policy predicate directly
-            fs_denies = [p for p in cfg["policies"] if p.name and p.name.startswith("enforce_realpath_")]
-            self.assertTrue(fs_denies)
-            self.assertTrue(fs_denies[0].when({"Path": "/etc/passwd"}))
-            self.assertFalse(fs_denies[0].when({"Path": "README.md"}))
+            # Invoke filesystem realpath policy predicates directly
+            fs_denies_by_name = {
+                p.name: p
+                for p in cfg["policies"]
+                if p.name and p.name.startswith("enforce_realpath_")
+            }
+            self.assertIn("enforce_realpath_view_file", fs_denies_by_name)
+            self.assertIn("enforce_realpath_edit_file", fs_denies_by_name)
+            self.assertTrue(fs_denies_by_name["enforce_realpath_view_file"].when({"Path": "/etc/passwd"}))
+            self.assertFalse(fs_denies_by_name["enforce_realpath_view_file"].when({"Path": "README.md"}))
+            self.assertFalse(
+                fs_denies_by_name["enforce_realpath_view_file"].when({"AbsolutePath": mcp_schema_file})
+            )
+            self.assertTrue(
+                fs_denies_by_name["enforce_realpath_edit_file"].when({"Path": mcp_schema_file})
+            )
+            self.assertTrue(
+                fs_denies_by_name["enforce_realpath_edit_file"].when({"Path": brain_mcp_schema_file})
+            )
+
+    async def test_main_resolves_relative_app_data_dir_before_chdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            caller_cwd = os.path.join(tmp, "caller")
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(caller_cwd)
+            os.makedirs(ws)
+
+            fake_sdk = _make_fake_sdk(mcp_has_env=True)
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": ws,
+                "AGY_APP_DATA_DIR": "./rel-app-data",
+                "AGY_MODE": "goal",
+                "AGY_PROMPT": "Inspect repo",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+            }
+            orig_cwd = os.getcwd()
+            os.chdir(caller_cwd)
+            try:
+                await self._run_main_with_env(env, fake_sdk)
+            finally:
+                os.chdir(orig_cwd)
+
+            cfg = fake_sdk["captured"]["config"].kwargs
+            self.assertEqual(
+                cfg["app_data_dir"],
+                os.path.realpath(os.path.join(caller_cwd, "rel-app-data")),
+            )
+
+    async def test_main_rejects_in_workspace_trusted_diff_dir_and_unlinks_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            external = os.path.join(tmp, "external")
+            in_ws_diff = os.path.join(ws, "sneaky-diff")
+            os.makedirs(in_ws_diff)
+            os.makedirs(external)
+            with open(os.path.join(in_ws_diff, "diff.patch"), "w", encoding="utf-8") as f:
+                f.write("IN_WS_SPOOF")
+            external_marker = os.path.join(external, "keep.txt")
+            with open(external_marker, "w", encoding="utf-8") as f:
+                f.write("KEEP")
+
+            # Pre-existing symlinked .agy-pr-diff when GITHUB_ACTIONS != "true"
+            ws_diff_link = os.path.join(ws, ".agy-pr-diff")
+            os.symlink(external, ws_diff_link)
+
+            fake_sdk = _make_fake_sdk(mcp_has_env=True)
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": ws,
+                "AGY_TRUSTED_PR_DIFF_DIR": in_ws_diff,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            await self._run_main_with_env(env, fake_sdk)
+
+            self.assertFalse(os.path.lexists(ws_diff_link))
+            self.assertTrue(os.path.exists(external_marker))
 
     async def test_main_trusted_goal_mode_sandbox_check_and_env_file_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
