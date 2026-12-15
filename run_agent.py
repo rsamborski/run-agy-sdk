@@ -315,6 +315,24 @@ def validate_filesystem_args(
     return True
 
 
+def _remove_workspace_diff_dir(workspace_real: str) -> str | None:
+    """Remove any existing .agy-pr-diff file, symlink, or directory without following symlinks."""
+    diff_path = os.path.join(workspace_real, ".agy-pr-diff")
+    if os.path.islink(diff_path) or os.path.isfile(diff_path):
+        try:
+            os.unlink(diff_path)
+            return diff_path
+        except OSError:
+            return None
+    if os.path.isdir(diff_path):
+        try:
+            shutil.rmtree(diff_path)
+            return diff_path
+        except OSError:
+            return None
+    return None
+
+
 def neutralize_untrusted_workspace_configs(workspace_real: str) -> list[str]:
     """Remove untrusted lifecycle hooks/MCP configs in ephemeral CI checkouts."""
     removed: list[str] = []
@@ -334,19 +352,9 @@ def neutralize_untrusted_workspace_configs(workspace_real: str) -> list[str]:
                         removed.append(full_path)
                     except OSError:
                         pass
-    spoofed_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
-    if os.path.islink(spoofed_diff_dir) or os.path.isfile(spoofed_diff_dir):
-        try:
-            os.unlink(spoofed_diff_dir)
-            removed.append(spoofed_diff_dir)
-        except OSError:
-            pass
-    elif os.path.isdir(spoofed_diff_dir):
-        try:
-            shutil.rmtree(spoofed_diff_dir)
-            removed.append(spoofed_diff_dir)
-        except OSError:
-            pass
+    removed_diff = _remove_workspace_diff_dir(workspace_real)
+    if removed_diff:
+        removed.append(removed_diff)
     return removed
 
 
@@ -475,17 +483,24 @@ def _is_single_mcp_repo_mismatch(
             candidate = f"{str(owner or '').strip()}/{str(repo or '').strip()}".lower()
             if candidate != expected_norm:
                 return True
-        query = str(payload.get("query") or payload.get("q") or "").strip().lower()
-        if not query:
+        queries = [
+            str(payload[k]).strip().lower()
+            for k in ("query", "q")
+            if k in payload and payload[k] is not None
+        ]
+        if not queries:
             return True
-        repo_qualifiers = re.findall(r"(?<![a-zA-Z0-9_-])repo:([^\s)]+)", query)
-        scope_qualifiers = re.findall(
-            r"(?<![a-zA-Z0-9_-])(?:-repo|org|user):([^\s)]+)", query
-        )
-        if not repo_qualifiers or scope_qualifiers:
-            return True
-        if any(r.strip("'\"") != expected_norm for r in repo_qualifiers):
-            return True
+        for query in queries:
+            if not query:
+                return True
+            repo_qualifiers = re.findall(r"(?<![a-zA-Z0-9_-])repo:([^\s)]+)", query)
+            scope_qualifiers = re.findall(
+                r"(?<![a-zA-Z0-9_-])(?:-repo|org|user):([^\s)]+)", query
+            )
+            if not repo_qualifiers or scope_qualifiers:
+                return True
+            if any(r.strip("'\"") != expected_norm for r in repo_qualifiers):
+                return True
         return False
 
     candidate = f"{str(owner or '').strip()}/{str(repo or '').strip()}".lower()
@@ -515,18 +530,25 @@ def _is_single_mcp_target_mismatch(
     if base_tool in {"pull_request_review_write", "add_comment_to_pending_review"}:
         if not expected_pr_number:
             return True
-        raw_pr = payload.get("pullNumber", payload.get("pull_number"))
-        norm_pr = _normalize_id_number(raw_pr)
-        if not norm_pr or norm_pr != expected_pr_number.strip():
+        pr_values = [
+            _normalize_id_number(payload[k])
+            for k in ("pullNumber", "pull_number")
+            if k in payload and payload[k] is not None
+        ]
+        expected_pr = expected_pr_number.strip()
+        if not pr_values or any(not v or v != expected_pr for v in pr_values):
             return True
 
     if base_tool == "add_issue_comment":
         target = (expected_pr_number or expected_issue_number).strip()
         if not target:
             return True
-        raw_issue = payload.get("issue_number", payload.get("issueNumber"))
-        norm_issue = _normalize_id_number(raw_issue)
-        if not norm_issue or norm_issue != target:
+        issue_values = [
+            _normalize_id_number(payload[k])
+            for k in ("issue_number", "issueNumber")
+            if k in payload and payload[k] is not None
+        ]
+        if not issue_values or any(not v or v != target for v in issue_values):
             return True
 
     return False
@@ -654,6 +676,7 @@ def validate_tool_call(
                     for k, v in args.items()
                     if v is not None
                     and str(k).lower().replace("_", "") in _NORMALIZED_PATH_ARG_KEYS
+                    and not _is_valid_path_value(v, workspace_real, extra_dirs)
                 ),
                 f"keys={sorted(args.keys())}",
             )
@@ -975,18 +998,19 @@ async def main() -> None:
                 file=sys.stderr,
             )
 
-    if (
-        is_review_mode
-        and trusted_diff_dir
-        and os.path.isdir(trusted_diff_dir)
-        and os.path.commonpath([workspace_real, trusted_diff_dir]) != workspace_real
-    ):
-        dest_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
-        os.makedirs(dest_diff_dir, exist_ok=True)
-        for fname in ("index.txt", "diff.patch"):
-            src_file = os.path.join(trusted_diff_dir, fname)
-            if os.path.isfile(src_file) and not os.path.islink(src_file):
-                shutil.copy2(src_file, os.path.join(dest_diff_dir, fname))
+    if is_review_mode:
+        _remove_workspace_diff_dir(workspace_real)
+        if (
+            trusted_diff_dir
+            and os.path.isdir(trusted_diff_dir)
+            and not is_path_within_workspace(trusted_diff_dir, workspace_real)
+        ):
+            dest_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
+            os.makedirs(dest_diff_dir, exist_ok=True)
+            for fname in ("index.txt", "diff.patch"):
+                src_file = os.path.join(trusted_diff_dir, fname)
+                if os.path.isfile(src_file) and not os.path.islink(src_file):
+                    shutil.copy2(src_file, os.path.join(dest_diff_dir, fname))
 
     os.chdir(workspace_real)
 

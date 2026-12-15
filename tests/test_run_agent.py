@@ -464,6 +464,17 @@ class TestSecurityHelpers(unittest.TestCase):
             self.assertFalse(os.path.exists(spoofed_diff_dir))
             self.assertTrue(os.path.exists(safe_file))
 
+            # Symlinked .agy-pr-diff must be unlinked without touching its external target
+            with tempfile.TemporaryDirectory() as external_dir:
+                external_file = os.path.join(external_dir, "keep.txt")
+                with open(external_file, "w", encoding="utf-8") as f:
+                    f.write("KEEP")
+                os.symlink(external_dir, spoofed_diff_dir)
+                removed_sym = run_agent.neutralize_untrusted_workspace_configs(ws)
+                self.assertEqual(removed_sym, [spoofed_diff_dir])
+                self.assertFalse(os.path.lexists(spoofed_diff_dir))
+                self.assertTrue(os.path.exists(external_file))
+
     def test_prompt_interpolation_and_user_turn_isolation(self):
         raw = (
             "Repo=!{echo $REPOSITORY} PR=!{echo $PULL_REQUEST_NUMBER} "
@@ -523,6 +534,7 @@ class TestSecurityHelpers(unittest.TestCase):
             ("org_qualifier_rejected", {"query": f"org:google repo:{repo}"}, True),
             ("user_qualifier_rejected", {"query": f"user:rsamborski repo:{repo}"}, True),
             ("negated_repo_rejected", {"query": f"-repo:{repo}"}, True),
+            ("conflicting_query_and_q_rejected", {"query": f"repo:{repo}", "q": "repo:evil/other"}, True),
         ]
         for name, query_args, expected in search_cases:
             with self.subTest(search_case=name):
@@ -543,6 +555,8 @@ class TestSecurityHelpers(unittest.TestCase):
             ("issue_wrong_number", "add_issue_comment", {"issue_number": 8}, "", "7", True),
             ("issue_camel_int", "add_issue_comment", {"issueNumber": 7}, "", "7", False),
             ("issue_camel_float_int", "add_issue_comment", {"issueNumber": 7.0}, "", "7", False),
+            ("pr_conflicting_aliases_rejected", "pull_request_review_write", {"pullNumber": 42, "pull_number": 99}, "42", "", True),
+            ("issue_conflicting_aliases_rejected", "add_issue_comment", {"issue_number": 7, "issueNumber": 8}, "", "7", True),
         ]
         for name, tool, payload, exp_pr, exp_issue, expected in target_cases:
             with self.subTest(target_case=name):
@@ -710,6 +724,36 @@ class TestSecurityHelpers(unittest.TestCase):
             )
             self.assertFalse(ok)
             self.assertIn("arg keys:", reason)
+
+            # target_hint reports the offending path key (not an earlier valid path key) and falls back to keys=[...]
+            ok_multi, reason_multi = run_agent.validate_tool_call(
+                "view_file",
+                {"Path": schema_file, "TargetFile": "/etc/passwd"},
+                workspace_real=ws,
+                is_restricted_mode=True,
+                allowed_restricted_tools=allowed_review,
+                expected_repository=repo,
+                expected_pr_number="42",
+                expected_issue_number="42",
+                allowed_readonly_dirs=(mcp_root,),
+            )
+            self.assertFalse(ok_multi)
+            self.assertIn("TargetFile='/etc/passwd'", reason_multi)
+            self.assertNotIn("Path=", reason_multi)
+
+            ok_unknown, reason_unknown = run_agent.validate_tool_call(
+                "view_file",
+                {"customDict": {"nested": "/etc/passwd"}},
+                workspace_real=ws,
+                is_restricted_mode=True,
+                allowed_restricted_tools=allowed_review,
+                expected_repository=repo,
+                expected_pr_number="42",
+                expected_issue_number="42",
+                allowed_readonly_dirs=(mcp_root,),
+            )
+            self.assertFalse(ok_unknown)
+            self.assertIn("keys=['customDict']", reason_unknown)
 
     def test_is_disallowed_review_event_fail_closed_cases(self):
         cases = [
@@ -1160,6 +1204,40 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 cfg["app_data_dir"],
                 os.path.realpath(os.path.join(caller_cwd, "rel-app-data")),
             )
+
+    async def test_main_rejects_in_workspace_trusted_diff_dir_and_unlinks_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "ws")
+            external = os.path.join(tmp, "external")
+            in_ws_diff = os.path.join(ws, "sneaky-diff")
+            os.makedirs(in_ws_diff)
+            os.makedirs(external)
+            with open(os.path.join(in_ws_diff, "diff.patch"), "w", encoding="utf-8") as f:
+                f.write("IN_WS_SPOOF")
+            external_marker = os.path.join(external, "keep.txt")
+            with open(external_marker, "w", encoding="utf-8") as f:
+                f.write("KEEP")
+
+            # Pre-existing symlinked .agy-pr-diff when GITHUB_ACTIONS != "true"
+            ws_diff_link = os.path.join(ws, ".agy-pr-diff")
+            os.symlink(external, ws_diff_link)
+
+            fake_sdk = _make_fake_sdk(mcp_has_env=True)
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": ws,
+                "AGY_TRUSTED_PR_DIFF_DIR": in_ws_diff,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            await self._run_main_with_env(env, fake_sdk)
+
+            self.assertFalse(os.path.lexists(ws_diff_link))
+            self.assertTrue(os.path.exists(external_marker))
 
     async def test_main_trusted_goal_mode_sandbox_check_and_env_file_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
