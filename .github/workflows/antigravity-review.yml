@@ -108,6 +108,40 @@ jobs:
           path: 'pr-workspace'
           persist-credentials: false
 
+      - name: 'Generate PR diff and hunk index'
+        shell: 'bash'
+        run: |-
+          set -euo pipefail
+          DIFF_DIR="pr-workspace/.agy-pr-diff"
+          rm -rf "${DIFF_DIR}"
+          mkdir -p "${DIFF_DIR}"
+          if gh pr diff "${PR_NUMBER}" --repo "${GH_REPO}" > "${DIFF_DIR}/diff.patch"; then
+            python3 - "${DIFF_DIR}/diff.patch" "${DIFF_DIR}/index.txt" << 'PY'
+          import sys
+
+          patch_path, index_path = sys.argv[1], sys.argv[2]
+          lines_out = []
+          current_file = None
+          with open(patch_path, encoding="utf-8", errors="replace") as f:
+              for lineno, line in enumerate(f, 1):
+                  if line.startswith("diff --git "):
+                      current_file = line.strip()
+                      lines_out.append(f"{lineno}: {current_file}")
+                  elif line.startswith("@@ ") and current_file:
+                      lines_out.append(f"  {lineno}: {line.rstrip()}")
+          with open(index_path, "w", encoding="utf-8") as out:
+              out.write("\n".join(lines_out) + ("\n" if lines_out else ""))
+          PY
+          else
+            echo "::warning::Failed to fetch PR diff via gh; agent will rely on pull_request_read." >&2
+            : > "${DIFF_DIR}/diff.patch"
+            : > "${DIFF_DIR}/index.txt"
+          fi
+        env:
+          GH_TOKEN: '${{ steps.mint_identity_token.outputs.token || github.token }}'
+          GH_REPO: '${{ github.repository }}'
+          PR_NUMBER: '${{ steps.determine_pr.outputs.pr_number }}'
+
       - name: 'Run Antigravity PR Review'
         uses: './.trusted-action'
         id: 'agy_pr_review'
