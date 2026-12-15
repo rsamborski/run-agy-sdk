@@ -237,21 +237,28 @@ def is_path_within_allowed_dirs(
     try:
         ws_real = os.path.realpath(workspace_real)
         candidate = os.path.realpath(os.path.join(ws_real, raw_path))
-        for allowed_dir in (ws_real, *extra_allowed_dirs):
-            if not allowed_dir:
-                continue
-            wildcard_suffix = f"{os.sep}*{os.sep}mcp"
+    except (ValueError, OSError):
+        return False
+
+    wildcard_suffix = f"{os.sep}*{os.sep}mcp"
+    for allowed_dir in (ws_real, *extra_allowed_dirs):
+        if not allowed_dir:
+            continue
+        try:
             if allowed_dir.endswith(wildcard_suffix):
-                base_real = os.path.realpath(allowed_dir[: -len(wildcard_suffix)])
+                prefix = allowed_dir[: -len(wildcard_suffix)]
+                if not prefix:
+                    continue
+                base_real = os.path.realpath(prefix)
                 if _is_within_brain_mcp_dir(candidate, base_real):
                     return True
                 continue
             allowed_real = os.path.realpath(allowed_dir)
             if os.path.commonpath([allowed_real, candidate]) == allowed_real:
                 return True
-        return False
-    except (ValueError, OSError):
-        return False
+        except (ValueError, OSError):
+            continue
+    return False
 
 
 def is_path_within_workspace(raw_path: str, workspace_real: str) -> bool:
@@ -401,15 +408,12 @@ _DIRECT_MCP_ARG_KEYS = frozenset(
 )
 
 
-def iter_mcp_arg_payloads(args: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return all candidate MCP argument dicts (top-level and nested Arguments/arguments).
-
-    Validates every present layer so benign top-level fields cannot mask malicious
-    nested Arguments/arguments (or vice versa), and non-dict wrapper values fail closed.
-    """
+def _extract_mcp_wrapper_payloads(args: Any) -> tuple[bool, list[dict[str, Any]]]:
+    """Return (has_invalid_wrapper, candidate_payloads) for top-level and nested Arguments/arguments."""
     if not isinstance(args, dict):
-        return [{}]
+        return True, [{}]
 
+    has_invalid = False
     payloads: list[dict[str, Any]] = []
     if _DIRECT_MCP_ARG_KEYS & set(args.keys()):
         payloads.append(args)
@@ -417,9 +421,22 @@ def iter_mcp_arg_payloads(args: dict[str, Any]) -> list[dict[str, Any]]:
     for wrapper_key in ("Arguments", "arguments"):
         if wrapper_key in args and args[wrapper_key] is not None:
             nested = args[wrapper_key]
-            payloads.append(nested if isinstance(nested, dict) else {})
+            if isinstance(nested, dict):
+                payloads.append(nested)
+            else:
+                has_invalid = True
+                payloads.append({})
 
-    return payloads or [args]
+    return has_invalid, payloads or [args]
+
+
+def iter_mcp_arg_payloads(args: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return all candidate MCP argument dicts (top-level and nested Arguments/arguments).
+
+    Validates every present layer so benign top-level fields cannot mask malicious
+    nested Arguments/arguments (or vice versa), and non-dict wrapper values fail closed.
+    """
+    return _extract_mcp_wrapper_payloads(args)[1]
 
 
 def _normalize_id_number(val: Any) -> str:
@@ -516,14 +533,48 @@ def is_github_mcp_target_mismatch(
     )
 
 
-def is_disallowed_review_event(args: dict[str, Any]) -> bool:
-    """Return True if any candidate payload specifies a non-COMMENT review event."""
-    for payload in iter_mcp_arg_payloads(args):
+def is_disallowed_review_event(args: Any) -> bool:
+    """Return True if args are invalid or any candidate payload specifies a non-COMMENT review event."""
+    has_invalid, payloads = _extract_mcp_wrapper_payloads(args)
+    if has_invalid:
+        return True
+    for payload in payloads:
         event_val = payload.get("event")
         if event_val is not None and str(event_val).strip() != "":
             if str(event_val).strip().upper() != "COMMENT":
                 return True
     return False
+
+
+def _strip_tool_prefix(name: str) -> str:
+    """Strip server/namespace prefixes (e.g. 'github/', 'mcp__github__') from a tool name."""
+    return name.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+
+
+def _extract_mcp_wrapper_field(
+    args: dict[str, Any],
+    pascal_key: str,
+    snake_key: str,
+    *,
+    lowercase: bool = False,
+) -> tuple[bool, str]:
+    """Extract and validate a string field across PascalCase/snake_case wrapper keys."""
+    values: list[str] = []
+    for key in (pascal_key, snake_key):
+        if key in args and args[key] is not None:
+            raw_val = args[key]
+            if not isinstance(raw_val, str):
+                return False, f"Invalid non-string '{key}' in call_mcp_tool"
+            norm_val = raw_val.strip()
+            if lowercase:
+                norm_val = norm_val.lower()
+            values.append(norm_val)
+    if len(set(values)) > 1:
+        return False, f"Conflicting {pascal_key}/{snake_key} in call_mcp_tool"
+    return True, values[0] if values else ""
+
+
+_MCP_WRAPPER_EXCLUDED_BUILTIN_TOOLS = frozenset(_FILESYSTEM_TOOLS | {"finish"})
 
 
 def validate_tool_call(
@@ -545,22 +596,40 @@ def validate_tool_call(
     if tool_args is not None and not isinstance(tool_args, dict):
         return False, f"Tool '{tool_name}' received non-dict arguments"
     args = tool_args or {}
-    base_tool = tool_name.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+    base_tool = _strip_tool_prefix(tool_name)
     wrapper_server = ""
+    is_mcp_wrapper = base_tool == "call_mcp_tool"
 
-    if base_tool == "call_mcp_tool":
-        wrapper_server = str(
-            args.get("ServerName") or args.get("server_name") or ""
-        ).strip().lower()
-        inner_tool = str(args.get("ToolName") or args.get("tool_name") or "").strip()
-        if not inner_tool:
+    if is_mcp_wrapper:
+        ok_srv, wrapper_server_or_err = _extract_mcp_wrapper_field(
+            args, "ServerName", "server_name", lowercase=True
+        )
+        if not ok_srv:
+            return False, wrapper_server_or_err
+        ok_tool, inner_tool_or_err = _extract_mcp_wrapper_field(
+            args, "ToolName", "tool_name"
+        )
+        if not ok_tool:
+            return False, inner_tool_or_err
+        if not inner_tool_or_err:
             return False, "MCP wrapper call_mcp_tool missing ToolName"
-        base_tool = inner_tool.rsplit("/", 1)[-1].rsplit("__", 1)[-1]
+        wrapper_server = wrapper_server_or_err
+        base_tool = _strip_tool_prefix(inner_tool_or_err)
 
-    if is_restricted_mode and base_tool not in allowed_restricted_tools:
-        return False, f"Tool '{tool_name}' is not permitted in restricted mode"
+    if is_restricted_mode:
+        if is_mcp_wrapper:
+            if wrapper_server != "github":
+                return (
+                    False,
+                    f"MCP server '{wrapper_server or '<missing>'}' is not permitted in restricted mode",
+                )
+            mcp_allowed = allowed_restricted_tools - _MCP_WRAPPER_EXCLUDED_BUILTIN_TOOLS
+            if base_tool not in mcp_allowed:
+                return False, f"Tool '{tool_name}' is not permitted in restricted mode"
+        elif base_tool not in allowed_restricted_tools:
+            return False, f"Tool '{tool_name}' is not permitted in restricted mode"
 
-    if base_tool in _FILESYSTEM_TOOLS:
+    if not is_mcp_wrapper and base_tool in _FILESYSTEM_TOOLS:
         extra_dirs = _extra_allowed_dirs_for_tool(base_tool, allowed_readonly_dirs)
         if not validate_filesystem_args(
             args, workspace_real, extra_allowed_dirs=extra_dirs
@@ -787,6 +856,7 @@ async def main() -> None:
         sys.exit(1)
 
     action_path = os.path.abspath(os.environ.get("GITHUB_ACTION_PATH") or os.getcwd())
+    app_data_dir = resolve_app_data_dir(os.environ.get("AGY_APP_DATA_DIR"))
     raw_github_output = os.environ.get("GITHUB_OUTPUT", "").strip()
     github_output_path = os.path.abspath(raw_github_output) if raw_github_output else ""
 
@@ -952,7 +1022,6 @@ async def main() -> None:
                 enable_subagents=False,
             )
 
-        app_data_dir = resolve_app_data_dir(os.environ.get("AGY_APP_DATA_DIR"))
         mcp_schema_dir = os.path.realpath(os.path.join(app_data_dir, "mcp"))
         brain_mcp_schema_pattern = os.path.join(
             os.path.realpath(os.path.join(app_data_dir, "brain")), "*", "mcp"
