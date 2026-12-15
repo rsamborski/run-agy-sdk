@@ -634,9 +634,27 @@ def validate_tool_call(
         if not validate_filesystem_args(
             args, workspace_real, extra_allowed_dirs=extra_dirs
         ):
+            target_hint = next(
+                (
+                    f"{k}={args[k]!r}"
+                    for k in (
+                        "AbsolutePath",
+                        "Path",
+                        "TargetFile",
+                        "DirectoryPath",
+                        "SearchDirectory",
+                        "SearchPath",
+                        "absolute_path",
+                        "path",
+                        "target_file",
+                    )
+                    if k in args
+                ),
+                f"keys={sorted(args.keys())}",
+            )
             return (
                 False,
-                f"Filesystem tool '{tool_name}' target resolves outside workspace",
+                f"Filesystem tool '{tool_name}' target resolves outside workspace ({target_hint})",
             )
 
     is_github_mcp = (
