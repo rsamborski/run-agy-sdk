@@ -446,18 +446,22 @@ class TestSecurityHelpers(unittest.TestCase):
             os.makedirs(os.path.join(ws, "plugins", "evil"))
             os.makedirs(os.path.join(ws, "src"))
             os.makedirs(os.path.join(ws, ".git"))
+            os.makedirs(os.path.join(ws, ".agy-pr-diff"))
 
             bad_hook = os.path.join(ws, ".agents", "hooks.json")
             bad_mcp = os.path.join(ws, "plugins", "evil", "mcp_config.json")
+            spoofed_diff_dir = os.path.join(ws, ".agy-pr-diff")
+            spoofed_diff = os.path.join(spoofed_diff_dir, "diff.patch")
             safe_file = os.path.join(ws, "src", "hooks.json")
-            for p in (bad_hook, bad_mcp, safe_file):
+            for p in (bad_hook, bad_mcp, spoofed_diff, safe_file):
                 with open(p, "w", encoding="utf-8") as f:
                     f.write("{}")
 
             removed = run_agent.neutralize_untrusted_workspace_configs(ws)
-            self.assertEqual(set(removed), {bad_hook, bad_mcp})
+            self.assertEqual(set(removed), {bad_hook, bad_mcp, spoofed_diff_dir})
             self.assertFalse(os.path.exists(bad_hook))
             self.assertFalse(os.path.exists(bad_mcp))
+            self.assertFalse(os.path.exists(spoofed_diff_dir))
             self.assertTrue(os.path.exists(safe_file))
 
     def test_prompt_interpolation_and_user_turn_isolation(self):
@@ -941,9 +945,20 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "pr-workspace")
             os.makedirs(os.path.join(ws, ".agents"))
+            os.makedirs(os.path.join(ws, ".agy-pr-diff"))
             evil_hook = os.path.join(ws, ".agents", "hooks.json")
+            spoofed_diff = os.path.join(ws, ".agy-pr-diff", "diff.patch")
             with open(evil_hook, "w", encoding="utf-8") as f:
                 f.write("{}")
+            with open(spoofed_diff, "w", encoding="utf-8") as f:
+                f.write("SPOOFED")
+
+            trusted_diff_dir = os.path.join(tmp, "pr-diff")
+            os.makedirs(trusted_diff_dir)
+            with open(os.path.join(trusted_diff_dir, "index.txt"), "w", encoding="utf-8") as f:
+                f.write("1: diff --git a/a.py b/a.py\n")
+            with open(os.path.join(trusted_diff_dir, "diff.patch"), "w", encoding="utf-8") as f:
+                f.write("TRUSTED_DIFF")
 
             creds_file = os.path.join(tmp, "secrets.json")
             with open(creds_file, "w", encoding="utf-8") as f:
@@ -966,6 +981,7 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 "GITHUB_ACTION_PATH": REPO_ROOT,
                 "GITHUB_OUTPUT": gh_output,
                 "AGY_APP_DATA_DIR": app_data_dir,
+                "AGY_TRUSTED_PR_DIFF_DIR": trusted_diff_dir,
                 "AGY_CREDENTIALS_FILE": creds_file,
                 "AGY_CREDENTIALS_DIR": tmp,
                 "AGY_WORKSPACE_DIR": ws,
@@ -983,6 +999,8 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             stdout, stderr = await self._run_main_with_env(env, fake_sdk)
 
             self.assertFalse(os.path.exists(evil_hook), "Workspace hooks.json must be neutralized")
+            with open(spoofed_diff, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "TRUSTED_DIFF")
             self.assertFalse(os.path.exists(creds_file), "Creds file must be deleted")
             self.assertIn("Review complete.", stdout)
             self.assertIn("Removed untrusted workspace config", stderr)
@@ -1052,6 +1070,23 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 self.assertTrue(res_wrapped.allow)
+
+                res_call_mcp_tool = await guard_hook(
+                    _FakeToolCall(
+                        "call_mcp_tool",
+                        {
+                            "ServerName": "github",
+                            "ToolName": "pull_request_read",
+                            "Arguments": {
+                                "method": "get",
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42.0,
+                            },
+                        },
+                    )
+                )
+                self.assertTrue(res_call_mcp_tool.allow)
 
                 with redirect_stderr(io.StringIO()):
                     res_deny = await guard_hook(

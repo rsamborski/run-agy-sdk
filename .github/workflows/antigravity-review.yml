@@ -112,7 +112,7 @@ jobs:
         shell: 'bash'
         run: |-
           set -euo pipefail
-          DIFF_DIR="pr-workspace/.agy-pr-diff"
+          DIFF_DIR="pr-diff"
           rm -rf "${DIFF_DIR}"
           mkdir -p "${DIFF_DIR}"
           if gh pr diff "${PR_NUMBER}" --repo "${GH_REPO}" > "${DIFF_DIR}/diff.patch"; then
@@ -145,6 +145,8 @@ jobs:
       - name: 'Run Antigravity PR Review'
         uses: './.trusted-action'
         id: 'agy_pr_review'
+        env:
+          AGY_TRUSTED_PR_DIFF_DIR: '${{ github.workspace }}/pr-diff'
         with:
           api-key: '${{ secrets.GEMINI_API_KEY || secrets.ANTIGRAVITY_API_KEY }}'
           github-token: '${{ steps.mint_identity_token.outputs.token || github.token }}'

@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import uuid
@@ -333,6 +334,19 @@ def neutralize_untrusted_workspace_configs(workspace_real: str) -> list[str]:
                         removed.append(full_path)
                     except OSError:
                         pass
+    spoofed_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
+    if os.path.islink(spoofed_diff_dir) or os.path.isfile(spoofed_diff_dir):
+        try:
+            os.unlink(spoofed_diff_dir)
+            removed.append(spoofed_diff_dir)
+        except OSError:
+            pass
+    elif os.path.isdir(spoofed_diff_dir):
+        try:
+            shutil.rmtree(spoofed_diff_dir)
+            removed.append(spoofed_diff_dir)
+        except OSError:
+            pass
     return removed
 
 
@@ -636,19 +650,10 @@ def validate_tool_call(
         ):
             target_hint = next(
                 (
-                    f"{k}={args[k]!r}"
-                    for k in (
-                        "AbsolutePath",
-                        "Path",
-                        "TargetFile",
-                        "DirectoryPath",
-                        "SearchDirectory",
-                        "SearchPath",
-                        "absolute_path",
-                        "path",
-                        "target_file",
-                    )
-                    if k in args
+                    f"{k}={v!r}"
+                    for k, v in args.items()
+                    if v is not None
+                    and str(k).lower().replace("_", "") in _NORMALIZED_PATH_ARG_KEYS
                 ),
                 f"keys={sorted(args.keys())}",
             )
@@ -875,6 +880,10 @@ async def main() -> None:
 
     action_path = os.path.abspath(os.environ.get("GITHUB_ACTION_PATH") or os.getcwd())
     app_data_dir = resolve_app_data_dir(os.environ.get("AGY_APP_DATA_DIR"))
+    raw_trusted_diff_dir = os.environ.pop("AGY_TRUSTED_PR_DIFF_DIR", "").strip()
+    trusted_diff_dir = (
+        os.path.realpath(raw_trusted_diff_dir) if raw_trusted_diff_dir else ""
+    )
     raw_github_output = os.environ.get("GITHUB_OUTPUT", "").strip()
     github_output_path = os.path.abspath(raw_github_output) if raw_github_output else ""
 
@@ -965,6 +974,19 @@ async def main() -> None:
                 f"Warning: Removed untrusted workspace config in untrusted CI mode: {cfg_path}",
                 file=sys.stderr,
             )
+
+    if (
+        is_review_mode
+        and trusted_diff_dir
+        and os.path.isdir(trusted_diff_dir)
+        and os.path.commonpath([workspace_real, trusted_diff_dir]) != workspace_real
+    ):
+        dest_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
+        os.makedirs(dest_diff_dir, exist_ok=True)
+        for fname in ("index.txt", "diff.patch"):
+            src_file = os.path.join(trusted_diff_dir, fname)
+            if os.path.isfile(src_file) and not os.path.islink(src_file):
+                shutil.copy2(src_file, os.path.join(dest_diff_dir, fname))
 
     os.chdir(workspace_real)
 
