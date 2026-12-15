@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import enum
 import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -628,27 +630,42 @@ def build_budget_limits() -> dict[str, int]:
     return limits
 
 
+def _normalize_json_scalar(val: Any) -> tuple[bool, Any]:
+    """Normalize a JSON-serializable scalar (unwrapping Enum and rejecting NaN/Inf)."""
+    if isinstance(val, enum.Enum):
+        val = val.value
+    if val is None or isinstance(val, (str, bool, int)):
+        return True, val
+    if isinstance(val, float) and math.isfinite(val):
+        return True, val
+    return False, None
+
+
 def _to_jsonable_dict(obj: Any) -> dict[str, Any]:
     """Convert an SDK stats/usage dict or object into a flat JSON-serializable dict."""
     if obj is None:
         return {}
-    if isinstance(obj, dict):
-        raw = obj
-    elif callable(getattr(obj, "model_dump", None)):
-        dumped = obj.model_dump()
-        raw = dumped if isinstance(dumped, dict) else {}
-    elif callable(getattr(obj, "to_dict", None)):
-        dumped = obj.to_dict()
-        raw = dumped if isinstance(dumped, dict) else {}
-    elif hasattr(obj, "__dict__"):
-        raw = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
-    else:
+    try:
+        if isinstance(obj, dict):
+            raw = obj
+        elif callable(getattr(obj, "model_dump", None)):
+            dumped = obj.model_dump()
+            raw = dumped if isinstance(dumped, dict) else {}
+        elif callable(getattr(obj, "to_dict", None)):
+            dumped = obj.to_dict()
+            raw = dumped if isinstance(dumped, dict) else {}
+        elif hasattr(obj, "__dict__"):
+            raw = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        else:
+            return {}
+    except Exception:
         return {}
 
     result: dict[str, Any] = {}
     for key, val in raw.items():
-        if isinstance(val, (str, int, float, bool)) or val is None:
-            result[str(key)] = val
+        ok, norm_val = _normalize_json_scalar(val)
+        if ok:
+            result[str(key)] = norm_val
     return result
 
 
@@ -659,7 +676,11 @@ def extract_execution_stats(response: Any, agent: Any) -> dict[str, Any]:
         if source is None:
             continue
         for container_attr in ("stats", "usage", "usage_metadata", "budget_status"):
-            stats.update(_to_jsonable_dict(getattr(source, container_attr, None)))
+            try:
+                container = getattr(source, container_attr, None)
+            except Exception:
+                continue
+            stats.update(_to_jsonable_dict(container))
         for scalar_attr in (
             "stop_reason",
             "finish_reason",
@@ -670,10 +691,26 @@ def extract_execution_stats(response: Any, agent: Any) -> dict[str, Any]:
             "output_tokens",
             "total_tokens",
         ):
-            val = getattr(source, scalar_attr, None)
-            if val is not None and isinstance(val, (str, int, float, bool)):
-                stats[scalar_attr] = val
+            try:
+                val = getattr(source, scalar_attr, None)
+            except Exception:
+                continue
+            if val is not None:
+                ok, norm_val = _normalize_json_scalar(val)
+                if ok and norm_val is not None:
+                    stats[scalar_attr] = norm_val
     return stats
+
+
+_BUDGET_STOP_REASON_TOKENS = (
+    "budget",
+    "max_tokens",
+    "max_model_calls",
+    "max_tool_calls",
+    "max_input",
+    "max_output",
+    "token_limit",
+)
 
 
 def detect_budget_cap_warning(
@@ -690,7 +727,7 @@ def detect_budget_cap_warning(
         reason_val = stats.get(reason_key)
         if isinstance(reason_val, str):
             norm = reason_val.strip().lower()
-            if any(tok in norm for tok in ("budget", "max_", "limit", "exhausted")):
+            if any(tok in norm for tok in _BUDGET_STOP_REASON_TOKENS):
                 reasons.append(f"{reason_key}={reason_val!r}")
 
     counter_pairs = (
@@ -706,6 +743,7 @@ def detect_budget_cap_warning(
         if (
             isinstance(observed, (int, float))
             and not isinstance(observed, bool)
+            and math.isfinite(observed)
             and limit is not None
             and observed >= limit
         ):
@@ -1083,10 +1121,9 @@ async def main() -> None:
 
             full_text = "".join(full_response_text)
             execution_stats = extract_execution_stats(response, agent)
+            stats_json = json.dumps(execution_stats, sort_keys=True, allow_nan=False)
             if execution_stats:
-                print(
-                    f"[BUDGET] Execution stats: {json.dumps(execution_stats, sort_keys=True)}"
-                )
+                print(f"[BUDGET] Execution stats: {stats_json}")
             cap_warning = detect_budget_cap_warning(
                 execution_stats, budget_limits, full_text
             )
@@ -1098,9 +1135,7 @@ async def main() -> None:
                     delimiter = f"EOF_{uuid.uuid4().hex}"
                     with open(github_output_path, "a", encoding="utf-8") as f:
                         f.write(f"response<<{delimiter}\n{full_text}\n{delimiter}\n")
-                        f.write(
-                            f"stats={json.dumps(execution_stats, sort_keys=True)}\n"
-                        )
+                        f.write(f"stats={stats_json}\n")
                 except Exception as e:
                     print(
                         f"Warning: Failed to write to GITHUB_OUTPUT: {e}",

@@ -14,9 +14,11 @@
 
 """Unit and security tests for run_agent.py and repository workflow invariants."""
 
+import enum
 import glob
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -790,7 +792,12 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 "AGY_MAX_INPUT_TOKENS": "800000",
                 "AGY_MAX_OUTPUT_TOKENS": "80000",
             }
-            _, stderr = await self._run_main_with_env(env, fake_sdk)
+            with mock.patch.object(
+                run_agent,
+                "extract_execution_stats",
+                return_value={"prompt_token_count": 686757},
+            ):
+                stdout, stderr = await self._run_main_with_env(env, fake_sdk)
 
             budget = fake_sdk["captured"]["config"].kwargs["budget_config"].kwargs
             self.assertEqual(budget["max_model_calls"], 60)
@@ -798,11 +805,12 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(budget["max_input_tokens"], 800_000)
             self.assertEqual(budget["max_output_tokens"], 80_000)
             self.assertEqual(budget["max_total_tokens"], 880_000)
+            self.assertIn('[BUDGET] Execution stats: {"prompt_token_count": 686757}', stdout)
             self.assertIn("::warning::Antigravity agent session exited with an empty final response", stderr)
 
             with open(gh_output, encoding="utf-8") as f:
                 out_content = f.read()
-            self.assertIn("stats={}", out_content)
+            self.assertIn('stats={"prompt_token_count": 686757}', out_content)
 
 
 class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
@@ -833,8 +841,12 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
                 },
             ),
             (
-                "invalid_and_negative_fall_back_to_defaults",
-                {"AGY_MAX_MODEL_CALLS": "abc", "AGY_MAX_TOOL_CALLS": "-5"},
+                "invalid_zero_and_negative_fall_back_to_defaults",
+                {
+                    "AGY_MAX_MODEL_CALLS": "abc",
+                    "AGY_MAX_TOOL_CALLS": "-5",
+                    "AGY_MAX_OUTPUT_TOKENS": "0",
+                },
                 {
                     "max_model_calls": 40,
                     "max_tool_calls": 80,
@@ -863,15 +875,36 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
                 ):
                     self.assertEqual(run_agent.build_budget_limits(), expected)
 
-    def test_extract_execution_stats_supports_dicts_objects_and_model_dump(self):
+    def test_extract_execution_stats_supports_dicts_objects_enums_and_errors(self):
+        class _StopReason(enum.Enum):
+            MAX_TOKENS = "MAX_TOKENS"
+
         class _FakeUsage:
             def model_dump(self):
-                return {"input_tokens": 123_456, "output_tokens": 4_567, "nested": {"skip": 1}}
+                return {
+                    "input_tokens": 123_456,
+                    "output_tokens": 4_567,
+                    "bad_nan": math.nan,
+                    "bad_inf": math.inf,
+                    "nested": {"skip": 1},
+                }
 
-        agent = pytypes.SimpleNamespace(stats={"model_calls": 12, "tool_calls": 20})
+        class _ToDictStats:
+            def to_dict(self):
+                return {"tool_calls": 20}
+
+        class _BrokenDump:
+            def model_dump(self):
+                raise RuntimeError("boom")
+
+        agent = pytypes.SimpleNamespace(
+            stats=_ToDictStats(),
+            usage_metadata=pytypes.SimpleNamespace(model_calls=12, _private=99),
+            budget_status=_BrokenDump(),
+        )
         response = pytypes.SimpleNamespace(
             usage=_FakeUsage(),
-            stop_reason="MAX_TOKENS",
+            stop_reason=_StopReason.MAX_TOKENS,
             budget_exceeded=True,
         )
         stats = run_agent.extract_execution_stats(response, agent)
@@ -886,13 +919,19 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
                 "budget_exceeded": True,
             },
         )
+        # Must be strictly valid JSON (allow_nan=False)
+        self.assertTrue(json.dumps(stats, allow_nan=False))
 
     def test_detect_budget_cap_warning_cases(self):
         limits = dict(run_agent._DEFAULT_BUDGET_LIMITS)
         cases = [
             ("healthy_session", {"input_tokens": 100_000, "model_calls": 5}, "Review complete.", None),
+            ("rate_limit_not_misreported", {"stop_reason": "rate_limit"}, "Review complete.", None),
+            ("unlimited_not_misreported", {"finish_reason": "unlimited"}, "Review complete.", None),
+            ("bool_and_inf_counters_ignored", {"model_calls": True, "input_tokens": math.inf}, "Review complete.", None),
             ("budget_exceeded_flag", {"budget_exceeded": True}, "Partial", "budget_exceeded=True"),
             ("stop_reason_budget", {"stop_reason": "BUDGET_EXHAUSTED"}, "Partial", "stop_reason='BUDGET_EXHAUSTED'"),
+            ("stop_reason_max_tokens", {"stop_reason": "MAX_TOKENS"}, "Partial", "stop_reason='MAX_TOKENS'"),
             ("input_tokens_reached", {"input_tokens": 500_000}, "Partial", "input_tokens=500000 reached max_input_tokens=500000"),
             ("model_calls_reached", {"model_calls": 40}, "Partial", "model_calls=40 reached max_model_calls=40"),
             ("empty_final_response", {}, "   ", "empty final response"),
