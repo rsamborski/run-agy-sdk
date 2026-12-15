@@ -551,6 +551,184 @@ def _build_mcp_deny_policies(
     return mcp_denies
 
 
+_DEFAULT_BUDGET_LIMITS: dict[str, int] = {
+    "max_model_calls": 40,
+    "max_tool_calls": 80,
+    "max_input_tokens": 500_000,
+    "max_output_tokens": 64_000,
+    "max_total_tokens": 564_000,
+}
+
+_MAX_BUDGET_CEILINGS: dict[str, int] = {
+    "max_model_calls": 200,
+    "max_tool_calls": 500,
+    "max_input_tokens": 5_000_000,
+    "max_output_tokens": 500_000,
+    "max_total_tokens": 5_500_000,
+}
+
+
+def parse_positive_int_env(
+    env_var: str,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: int,
+) -> int:
+    """Parse a bounded positive integer from an environment variable with safe fallback."""
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        print(
+            f"::warning::Invalid integer for {env_var}={raw!r}; using default {default}.",
+            file=sys.stderr,
+        )
+        return default
+    if parsed < min_val:
+        print(
+            f"::warning::{env_var}={parsed} is below minimum {min_val}; using default {default}.",
+            file=sys.stderr,
+        )
+        return default
+    if parsed > max_val:
+        print(
+            f"::warning::{env_var}={parsed} exceeds ceiling {max_val}; clamping to {max_val}.",
+            file=sys.stderr,
+        )
+        return max_val
+    return parsed
+
+
+def build_budget_limits() -> dict[str, int]:
+    """Build validated BudgetConfig limits from AGY_MAX_* environment variables."""
+    env_map = {
+        "max_model_calls": "AGY_MAX_MODEL_CALLS",
+        "max_tool_calls": "AGY_MAX_TOOL_CALLS",
+        "max_input_tokens": "AGY_MAX_INPUT_TOKENS",
+        "max_output_tokens": "AGY_MAX_OUTPUT_TOKENS",
+        "max_total_tokens": "AGY_MAX_TOTAL_TOKENS",
+    }
+    limits = {
+        key: parse_positive_int_env(
+            env_var,
+            _DEFAULT_BUDGET_LIMITS[key],
+            max_val=_MAX_BUDGET_CEILINGS[key],
+        )
+        for key, env_var in env_map.items()
+    }
+    if not os.environ.get("AGY_MAX_TOTAL_TOKENS", "").strip():
+        min_total = limits["max_input_tokens"] + limits["max_output_tokens"]
+        limits["max_total_tokens"] = min(
+            max(limits["max_total_tokens"], min_total),
+            _MAX_BUDGET_CEILINGS["max_total_tokens"],
+        )
+    return limits
+
+
+def _to_jsonable_dict(obj: Any) -> dict[str, Any]:
+    """Convert an SDK stats/usage dict or object into a flat JSON-serializable dict."""
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        raw = obj
+    elif callable(getattr(obj, "model_dump", None)):
+        dumped = obj.model_dump()
+        raw = dumped if isinstance(dumped, dict) else {}
+    elif callable(getattr(obj, "to_dict", None)):
+        dumped = obj.to_dict()
+        raw = dumped if isinstance(dumped, dict) else {}
+    elif hasattr(obj, "__dict__"):
+        raw = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+    else:
+        return {}
+
+    result: dict[str, Any] = {}
+    for key, val in raw.items():
+        if isinstance(val, (str, int, float, bool)) or val is None:
+            result[str(key)] = val
+    return result
+
+
+def extract_execution_stats(response: Any, agent: Any) -> dict[str, Any]:
+    """Collect any execution stats, token usage, or stop reason exposed by the SDK."""
+    stats: dict[str, Any] = {}
+    for source in (agent, response):
+        if source is None:
+            continue
+        for container_attr in ("stats", "usage", "usage_metadata", "budget_status"):
+            stats.update(_to_jsonable_dict(getattr(source, container_attr, None)))
+        for scalar_attr in (
+            "stop_reason",
+            "finish_reason",
+            "budget_exceeded",
+            "model_calls",
+            "tool_calls",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+        ):
+            val = getattr(source, scalar_attr, None)
+            if val is not None and isinstance(val, (str, int, float, bool)):
+                stats[scalar_attr] = val
+    return stats
+
+
+def detect_budget_cap_warning(
+    stats: dict[str, Any],
+    budget_limits: dict[str, int],
+    full_text: str,
+) -> str | None:
+    """Return a human-readable warning if the session appears capped by budget or returned empty."""
+    reasons: list[str] = []
+    if stats.get("budget_exceeded") is True:
+        reasons.append("budget_exceeded=True")
+
+    for reason_key in ("stop_reason", "finish_reason"):
+        reason_val = stats.get(reason_key)
+        if isinstance(reason_val, str):
+            norm = reason_val.strip().lower()
+            if any(tok in norm for tok in ("budget", "max_", "limit", "exhausted")):
+                reasons.append(f"{reason_key}={reason_val!r}")
+
+    counter_pairs = (
+        ("model_calls", "max_model_calls"),
+        ("tool_calls", "max_tool_calls"),
+        ("input_tokens", "max_input_tokens"),
+        ("output_tokens", "max_output_tokens"),
+        ("total_tokens", "max_total_tokens"),
+    )
+    for stat_key, limit_key in counter_pairs:
+        observed = stats.get(stat_key)
+        limit = budget_limits.get(limit_key)
+        if (
+            isinstance(observed, (int, float))
+            and not isinstance(observed, bool)
+            and limit is not None
+            and observed >= limit
+        ):
+            reasons.append(f"{stat_key}={observed} reached {limit_key}={limit}")
+
+    if reasons:
+        return (
+            "Antigravity agent session hit a budget cap "
+            f"({', '.join(reasons)}). Increase max-model-calls / max-tool-calls / "
+            "max-input-tokens / max-total-tokens inputs if reviewing large PRs."
+        )
+
+    if not full_text.strip():
+        return (
+            "Antigravity agent session exited with an empty final response; "
+            "it may have hit a budget limit "
+            f"(configured: {budget_limits}, observed stats: {stats or '{}'}). "
+            "Consider increasing max-input-tokens / max-total-tokens / max-model-calls."
+        )
+
+    return None
+
+
 async def main() -> None:
     if not _HAS_ANTIGRAVITY_SDK:
         print(
@@ -864,13 +1042,8 @@ async def main() -> None:
                 )
                 return types.HookResult(allow=False)
 
-        budget_config = types.BudgetConfig(
-            max_model_calls=25,
-            max_tool_calls=50,
-            max_input_tokens=200_000,
-            max_output_tokens=32_000,
-            max_total_tokens=232_000,
-        )
+        budget_limits = build_budget_limits()
+        budget_config = types.BudgetConfig(**budget_limits)
 
         config = LocalAgentConfig(
             api_key=api_key,
@@ -908,13 +1081,26 @@ async def main() -> None:
                 print("[Agent output streaming suppressed via stream-output=false]")
             print("\n::: End of Agent Session Execution :::")
 
+            full_text = "".join(full_response_text)
+            execution_stats = extract_execution_stats(response, agent)
+            if execution_stats:
+                print(
+                    f"[BUDGET] Execution stats: {json.dumps(execution_stats, sort_keys=True)}"
+                )
+            cap_warning = detect_budget_cap_warning(
+                execution_stats, budget_limits, full_text
+            )
+            if cap_warning:
+                print(f"::warning::{cap_warning}", file=sys.stderr)
+
             if github_output_path:
-                full_text = "".join(full_response_text)
                 try:
                     delimiter = f"EOF_{uuid.uuid4().hex}"
                     with open(github_output_path, "a", encoding="utf-8") as f:
                         f.write(f"response<<{delimiter}\n{full_text}\n{delimiter}\n")
-                        f.write("stats={}\n")
+                        f.write(
+                            f"stats={json.dumps(execution_stats, sort_keys=True)}\n"
+                        )
                 except Exception as e:
                     print(
                         f"Warning: Failed to write to GITHUB_OUTPUT: {e}",

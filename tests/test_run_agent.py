@@ -772,6 +772,140 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                     fake_sdk,
                 )
 
+    async def test_main_custom_budget_and_empty_response_cap_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_output = os.path.join(tmp, "github_output.txt")
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GITHUB_OUTPUT": gh_output,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "goal",
+                "AGY_PROMPT": "Inspect repo",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_MAX_MODEL_CALLS": "60",
+                "AGY_MAX_TOOL_CALLS": "120",
+                "AGY_MAX_INPUT_TOKENS": "800000",
+                "AGY_MAX_OUTPUT_TOKENS": "80000",
+            }
+            _, stderr = await self._run_main_with_env(env, fake_sdk)
+
+            budget = fake_sdk["captured"]["config"].kwargs["budget_config"].kwargs
+            self.assertEqual(budget["max_model_calls"], 60)
+            self.assertEqual(budget["max_tool_calls"], 120)
+            self.assertEqual(budget["max_input_tokens"], 800_000)
+            self.assertEqual(budget["max_output_tokens"], 80_000)
+            self.assertEqual(budget["max_total_tokens"], 880_000)
+            self.assertIn("::warning::Antigravity agent session exited with an empty final response", stderr)
+
+            with open(gh_output, encoding="utf-8") as f:
+                out_content = f.read()
+            self.assertIn("stats={}", out_content)
+
+
+class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
+    """Unit tests for configurable BudgetConfig parsing, stats extraction, and cap warnings."""
+
+    def test_build_budget_limits_defaults_overrides_and_clamping(self):
+        cases = [
+            (
+                "defaults",
+                {},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 564_000,
+                },
+            ),
+            (
+                "auto_raises_total_tokens_when_input_raised",
+                {"AGY_MAX_INPUT_TOKENS": "1000000"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 1_000_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 1_064_000,
+                },
+            ),
+            (
+                "invalid_and_negative_fall_back_to_defaults",
+                {"AGY_MAX_MODEL_CALLS": "abc", "AGY_MAX_TOOL_CALLS": "-5"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 564_000,
+                },
+            ),
+            (
+                "exceeding_ceiling_clamps",
+                {"AGY_MAX_MODEL_CALLS": "9999", "AGY_MAX_TOTAL_TOKENS": "99999999"},
+                {
+                    "max_model_calls": 200,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 5_500_000,
+                },
+            ),
+        ]
+        for name, env_vars, expected in cases:
+            with self.subTest(case=name):
+                with (
+                    mock.patch.dict(os.environ, env_vars, clear=True),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(run_agent.build_budget_limits(), expected)
+
+    def test_extract_execution_stats_supports_dicts_objects_and_model_dump(self):
+        class _FakeUsage:
+            def model_dump(self):
+                return {"input_tokens": 123_456, "output_tokens": 4_567, "nested": {"skip": 1}}
+
+        agent = pytypes.SimpleNamespace(stats={"model_calls": 12, "tool_calls": 20})
+        response = pytypes.SimpleNamespace(
+            usage=_FakeUsage(),
+            stop_reason="MAX_TOKENS",
+            budget_exceeded=True,
+        )
+        stats = run_agent.extract_execution_stats(response, agent)
+        self.assertEqual(
+            stats,
+            {
+                "model_calls": 12,
+                "tool_calls": 20,
+                "input_tokens": 123_456,
+                "output_tokens": 4_567,
+                "stop_reason": "MAX_TOKENS",
+                "budget_exceeded": True,
+            },
+        )
+
+    def test_detect_budget_cap_warning_cases(self):
+        limits = dict(run_agent._DEFAULT_BUDGET_LIMITS)
+        cases = [
+            ("healthy_session", {"input_tokens": 100_000, "model_calls": 5}, "Review complete.", None),
+            ("budget_exceeded_flag", {"budget_exceeded": True}, "Partial", "budget_exceeded=True"),
+            ("stop_reason_budget", {"stop_reason": "BUDGET_EXHAUSTED"}, "Partial", "stop_reason='BUDGET_EXHAUSTED'"),
+            ("input_tokens_reached", {"input_tokens": 500_000}, "Partial", "input_tokens=500000 reached max_input_tokens=500000"),
+            ("model_calls_reached", {"model_calls": 40}, "Partial", "model_calls=40 reached max_model_calls=40"),
+            ("empty_final_response", {}, "   ", "empty final response"),
+        ]
+        for name, stats, full_text, expected_substr in cases:
+            with self.subTest(case=name):
+                warning = run_agent.detect_budget_cap_warning(stats, limits, full_text)
+                if expected_substr is None:
+                    self.assertIsNone(warning)
+                else:
+                    self.assertIsNotNone(warning)
+                    self.assertIn(expected_substr, warning)
+
 
 class TestWorkflowSecurityInvariants(unittest.TestCase):
     """Static security checks across action.yml, workflows, and lockfiles."""
