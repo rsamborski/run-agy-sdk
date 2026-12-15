@@ -1088,11 +1088,43 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
         self.assertEqual(requests_made[1][2]["event"], "COMMENT")
         self.assertIn("Empty final response", requests_made[1][2]["body"])
 
+    def test_is_review_submission_tool_call_cases(self):
+        cases = [
+            ("create_pending_without_event", "github/pull_request_review_write", {"method": "create"}, False),
+            ("create_with_event", "github/pull_request_review_write", {"method": "create", "event": "COMMENT"}, True),
+            ("submit_pending_direct", "pull_request_review_write", {"method": "submit_pending"}, True),
+            ("legacy_submit_pending", "github/submit_pending_pull_request_review", {}, True),
+            (
+                "wrapped_call_mcp_tool_pascal",
+                "call_mcp_tool",
+                {"ServerName": "github", "ToolName": "pull_request_review_write", "Arguments": {"method": "submit_pending"}},
+                True,
+            ),
+            (
+                "wrapped_call_mcp_tool_lower_create",
+                "call_mcp_tool",
+                {"server_name": "github", "tool_name": "pull_request_review_write", "arguments": {"method": "create"}},
+                False,
+            ),
+            ("unrelated_tool", "github/pull_request_read", {"method": "get"}, False),
+            ("non_dict_args", "pull_request_review_write", "not-a-dict", False),
+        ]
+        for name, tool_name, tool_args, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    run_agent._is_review_submission_tool_call(tool_name, tool_args),
+                    expected,
+                )
+
     def test_post_budget_cap_fallback_review_skips_invalid_inputs_and_handles_errors(self):
         invalid_cases = [
             ("missing_repo", "", "42", "tok"),
             ("bad_repo_format", "no-slash", "42", "tok"),
             ("traversal_repo", "../evil/repo", "42", "tok"),
+            ("dotdot_owner", "../repo", "42", "tok"),
+            ("dotdot_repo", "owner/..", "42", "tok"),
+            ("zero_pr", "rsamborski/run-agy-sdk", "0", "tok"),
+            ("unicode_digit_pr", "rsamborski/run-agy-sdk", "²", "tok"),
             ("non_digit_pr", "rsamborski/run-agy-sdk", "42abc", "tok"),
             ("empty_token", "rsamborski/run-agy-sdk", "42", ""),
         ]
@@ -1102,6 +1134,15 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
                     run_agent.post_budget_cap_fallback_review(repo, pr, tok, "warn", {}),
                     "skipped",
                 )
+
+        # Unserializable stats (e.g. NaN) must fail cleanly inside try/except
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                run_agent.post_budget_cap_fallback_review(
+                    "rsamborski/run-agy-sdk", "42", "ghs-tok", "warn", {"x": math.nan}
+                ),
+                "failed",
+            )
 
         stderr_buf = io.StringIO()
         with (

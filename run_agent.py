@@ -770,6 +770,7 @@ def detect_budget_cap_warning(
 
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_POSITIVE_ASCII_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 
 def _is_review_submission_tool_call(tool_name: str, tool_args: Any) -> bool:
@@ -814,17 +815,12 @@ def post_budget_cap_fallback_review(
     token_clean = (github_token or "").strip()
     if (
         not _GITHUB_REPO_RE.fullmatch(repo_clean)
-        or not pr_clean.isdigit()
+        or any(seg in {".", ".."} for seg in repo_clean.split("/"))
+        or not _POSITIVE_ASCII_INT_RE.fullmatch(pr_clean)
         or not token_clean
     ):
         return "skipped"
 
-    stats_json = json.dumps(stats or {}, sort_keys=True, allow_nan=False)
-    body = (
-        "## ⚠️ Antigravity Review Incomplete (Budget Limit Reached)\n\n"
-        f"{cap_warning}\n\n"
-        f"**Execution stats:** `{stats_json}`"
-    )
     headers = {
         "Authorization": f"Bearer {token_clean}",
         "Accept": "application/vnd.github+json",
@@ -835,6 +831,12 @@ def post_budget_cap_fallback_review(
     reviews_url = f"{base}/repos/{repo_clean}/pulls/{pr_clean}/reviews"
 
     try:
+        stats_json = json.dumps(stats or {}, sort_keys=True, allow_nan=False)
+        body = (
+            "## ⚠️ Antigravity Review Incomplete (Budget Limit Reached)\n\n"
+            f"{cap_warning}\n\n"
+            f"**Execution stats:** `{stats_json}`"
+        )
         list_req = urllib.request.Request(
             f"{reviews_url}?per_page=100", headers=headers, method="GET"
         )
@@ -874,7 +876,7 @@ def post_budget_cap_fallback_review(
         with urllib.request.urlopen(create_req, timeout=15):
             pass
         return "created_comment_review"
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, TypeError, ValueError, OSError) as exc:
         print(
             f"::warning::Failed to post budget-cap fallback PR review: {type(exc).__name__}",
             file=sys.stderr,
@@ -1192,6 +1194,7 @@ async def main() -> None:
                 if not allowed:
                     print(f"[SECURITY] {reason}", file=sys.stderr)
                     return types.HookResult(allow=False)
+                # Best-effort pre-execution tracking (SDK only exposes pre_tool_call_decide)
                 if _is_review_submission_tool_call(t_name, t_args):
                     review_submitted = True
                 return types.HookResult(allow=True)
@@ -1217,6 +1220,8 @@ async def main() -> None:
         )
 
         print("Starting Antigravity Agent...")
+        cap_warning: str | None = None
+        execution_stats: dict[str, Any] = {}
         async with Agent(config) as agent:
             if run_command_enabled and enable_sandbox:
                 sandbox_status = getattr(agent, "sandbox_status", None)
@@ -1251,14 +1256,6 @@ async def main() -> None:
             )
             if cap_warning:
                 print(f"::warning::{cap_warning}", file=sys.stderr)
-                if is_review_mode and not review_submitted:
-                    post_budget_cap_fallback_review(
-                        repository,
-                        pr_number,
-                        github_token,
-                        cap_warning,
-                        execution_stats,
-                    )
 
             if github_output_path:
                 try:
@@ -1271,6 +1268,16 @@ async def main() -> None:
                         f"Warning: Failed to write to GITHUB_OUTPUT: {e}",
                         file=sys.stderr,
                     )
+
+        if is_review_mode and cap_warning and not review_submitted:
+            fallback_outcome = post_budget_cap_fallback_review(
+                repository,
+                pr_number,
+                github_token,
+                cap_warning,
+                execution_stats,
+            )
+            print(f"[BUDGET] Fallback PR review outcome: {fallback_outcome}")
     finally:
         if mcp_env_file:
             try:
