@@ -634,6 +634,7 @@ def validate_tool_call(
     args = tool_args or {}
     base_tool = _strip_tool_prefix(tool_name)
     wrapper_server = ""
+    wrapper_tool = ""
     is_mcp_wrapper = base_tool == "call_mcp_tool"
 
     if is_mcp_wrapper:
@@ -650,6 +651,7 @@ def validate_tool_call(
         if not inner_tool_or_err:
             return False, "MCP wrapper call_mcp_tool missing ToolName"
         wrapper_server = wrapper_server_or_err
+        wrapper_tool = inner_tool_or_err
         base_tool = _strip_tool_prefix(inner_tool_or_err)
 
     if is_restricted_mode:
@@ -661,7 +663,10 @@ def validate_tool_call(
                 )
             mcp_allowed = allowed_restricted_tools - _MCP_WRAPPER_EXCLUDED_BUILTIN_TOOLS
             if base_tool not in mcp_allowed:
-                return False, f"Tool '{tool_name}' is not permitted in restricted mode"
+                return (
+                    False,
+                    f"MCP tool '{wrapper_server}/{wrapper_tool}' is not permitted in restricted mode",
+                )
         elif base_tool not in allowed_restricted_tools:
             return False, f"Tool '{tool_name}' is not permitted in restricted mode"
 
