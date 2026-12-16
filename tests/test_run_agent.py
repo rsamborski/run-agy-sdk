@@ -116,9 +116,36 @@ class _FakeHookResult:
 
 
 class _FakeToolCall:
-    def __init__(self, name: str, args) -> None:
+    def __init__(self, name: str, args, *, id: str | None = None, step_id: str | None = None) -> None:
         self.name = name
         self.args = args
+        if id is not None:
+            self.id = id
+        if step_id is not None:
+            self.step_id = step_id
+
+
+class _FakeToolResult:
+    """Matches SDK ToolResult delivered to @hooks.post_tool_call (no .args attribute)."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        id: str | None = None,
+        step_id: str | None = None,
+        result=None,
+        error=None,
+        exception=None,
+        is_error: bool = False,
+    ) -> None:
+        self.name = name
+        self.id = id
+        self.step_id = step_id
+        self.result = result
+        self.error = error
+        self.exception = exception
+        self.is_error = is_error
 
 
 class _FakeMcpWithEnv:
@@ -1530,6 +1557,143 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 await self._run_main_with_env(env, fake_sdk)
             mock_fallback.assert_called_once()
             self.assertTrue(mock_fallback.call_args.kwargs.get("allow_create_new", True))
+
+    async def test_main_review_mode_correlates_tool_result_without_args_via_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _CorrelatedAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                    await pre_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                            id="call-1",
+                        )
+                    )
+                    await post_hook(
+                        _FakeToolResult("github/pull_request_review_write", id="call-1", result={"ok": True})
+                    )
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _CorrelatedAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(run_agent, "post_budget_cap_fallback_review") as mock_fallback:
+                _, stderr = await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+            self.assertNotIn("empty final response", stderr)
+
+    async def test_main_review_mode_ignores_errored_tool_result_and_runs_fallback(self):
+        error_variants = [
+            ("error_str", {"error": "HTTP 422"}),
+            ("exception_obj", {"exception": RuntimeError("timeout")}),
+            ("is_error_flag", {"is_error": True}),
+        ]
+        for label, err_kwargs in error_variants:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+                orig_agent_cls = fake_sdk["Agent"]
+
+                class _ErroredSubmitAgent(orig_agent_cls):
+                    async def chat(self, prompt: str):
+                        pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                        await pre_hook(
+                            _FakeToolCall(
+                                "github/pull_request_review_write",
+                                {
+                                    "owner": "rsamborski",
+                                    "repo": "run-agy-sdk",
+                                    "pullNumber": 42,
+                                    "method": "submit_pending",
+                                    "event": "COMMENT",
+                                },
+                                id="call-err",
+                            )
+                        )
+                        await post_hook(
+                            _FakeToolResult(
+                                "github/pull_request_review_write",
+                                id="call-err",
+                                **err_kwargs,
+                            )
+                        )
+                        return await super().chat(prompt)
+
+                fake_sdk["Agent"] = _ErroredSubmitAgent
+                env = {
+                    "GITHUB_ACTION_PATH": REPO_ROOT,
+                    "GEMINI_API_KEY": "gem-key",
+                    "GITHUB_TOKEN": "ghs-tok",
+                    "AGY_WORKSPACE_DIR": tmp,
+                    "AGY_MODE": "review",
+                    "AGY_PROMPT": "/antigravity-review",
+                    "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                    "AGY_PR_NUMBER": "42",
+                }
+                with mock.patch.object(
+                    run_agent,
+                    "post_budget_cap_fallback_review",
+                    return_value="submitted_pending",
+                ) as mock_fallback:
+                    await self._run_main_with_env(env, fake_sdk)
+                mock_fallback.assert_called_once()
+                self.assertTrue(mock_fallback.call_args.kwargs.get("allow_create_new"))
+
+    async def test_main_review_mode_correlates_unkeyed_tool_result_without_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _UnkeyedAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                    await pre_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                        )
+                    )
+                    await post_hook(_FakeToolResult("github/pull_request_review_write"))
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _UnkeyedAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(run_agent, "post_budget_cap_fallback_review") as mock_fallback:
+                _, stderr = await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+            self.assertNotIn("empty final response", stderr)
 
 
 class TestBudgetConfigurationAndCapLogging(unittest.TestCase):

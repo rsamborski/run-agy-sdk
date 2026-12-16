@@ -1132,6 +1132,33 @@ _POSITIVE_ASCII_INT_RE = re.compile(r"^[1-9][0-9]*$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
+_REVIEW_SUBMISSION_TOOL_NAMES = frozenset(
+    {
+        "pull_request_review_write",
+        "submit_pending_pull_request_review",
+        "call_mcp_tool",
+    }
+)
+
+
+def _tool_correlation_id(data: Any) -> str | None:
+    """Return a correlation key from ToolCall/ToolResult id or step_id if present."""
+    for attr in ("id", "step_id"):
+        val = getattr(data, attr, None)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _is_tool_result_error(data: Any) -> bool:
+    """Return True if a ToolResult carries an error, exception, or is_error flag."""
+    return bool(
+        getattr(data, "error", None)
+        or getattr(data, "exception", None)
+        or getattr(data, "is_error", False)
+    )
+
+
 def _is_review_submission_tool_call(tool_name: str, tool_args: Any) -> bool:
     """Return True if a tool call submits a GitHub pull request review."""
     if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
@@ -1580,9 +1607,12 @@ async def main() -> None:
         }
 
         review_submitted = False
+        pending_submission_ids: set[str] = set()
+        pending_unkeyed_submissions = 0
 
         @hooks.pre_tool_call_decide
         async def security_guard_hook(data: types.ToolCall) -> types.HookResult:
+            nonlocal pending_unkeyed_submissions
             try:
                 t_name = getattr(data, "name", "") or ""
                 t_args = getattr(data, "args", None)
@@ -1600,6 +1630,12 @@ async def main() -> None:
                 if not allowed:
                     print(f"[SECURITY] {reason}", file=sys.stderr)
                     return types.HookResult(allow=False, message=reason)
+                if _is_review_submission_tool_call(t_name, t_args):
+                    cid = _tool_correlation_id(data)
+                    if cid is not None:
+                        pending_submission_ids.add(cid)
+                    else:
+                        pending_unkeyed_submissions += 1
                 return types.HookResult(allow=True)
             except Exception as exc:
                 err_msg = f"Denying tool call due to guard exception: {exc}"
@@ -1612,10 +1648,30 @@ async def main() -> None:
 
             @post_tool_call_decorator
             async def track_review_submission_hook(data: Any) -> None:
-                nonlocal review_submitted
+                nonlocal review_submitted, pending_unkeyed_submissions
                 t_name = getattr(data, "name", "") or ""
                 t_args = getattr(data, "args", None)
-                if _is_review_submission_tool_call(t_name, t_args):
+                cid = _tool_correlation_id(data)
+                matched_id = cid is not None and cid in pending_submission_ids
+                if matched_id and cid is not None:
+                    pending_submission_ids.discard(cid)
+                base_tool = _strip_tool_prefix(t_name)
+                matched_unkeyed = (
+                    not matched_id
+                    and cid is None
+                    and t_args is None
+                    and pending_unkeyed_submissions > 0
+                    and base_tool in _REVIEW_SUBMISSION_TOOL_NAMES
+                )
+                if matched_unkeyed:
+                    pending_unkeyed_submissions -= 1
+                if _is_tool_result_error(data):
+                    return
+                if (
+                    (t_args is not None and _is_review_submission_tool_call(t_name, t_args))
+                    or matched_id
+                    or matched_unkeyed
+                ):
                     review_submitted = True
 
             registered_hooks.append(track_review_submission_hook)
