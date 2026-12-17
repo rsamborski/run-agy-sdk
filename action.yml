@@ -60,6 +60,26 @@ inputs:
     description: 'The Issue number.'
     required: false
     default: '${{ github.event.issue.number }}'
+  max-model-calls:
+    description: 'Maximum number of LLM calls per agent session (1-200)'
+    required: false
+    default: '40'
+  max-tool-calls:
+    description: 'Maximum number of tool invocations per agent session (1-500)'
+    required: false
+    default: '80'
+  max-input-tokens:
+    description: 'Maximum cumulative input tokens per agent session (1-5000000)'
+    required: false
+    default: '500000'
+  max-output-tokens:
+    description: 'Maximum cumulative output tokens per agent session (1-500000)'
+    required: false
+    default: '64000'
+  max-total-tokens:
+    description: 'Maximum cumulative total tokens per agent session (1-5500000; defaults to max(564000, max-input-tokens + max-output-tokens) when unset)'
+    required: false
+    default: ''
 
 outputs:
   response:
@@ -150,6 +170,11 @@ runs:
         AGY_DESCRIPTION: '${{ github.event.pull_request.body || github.event.issue.body }}'
         AGY_EVENT_NAME: '${{ github.event_name }}'
         AGY_IS_PULL_REQUEST: '${{ !!github.event.pull_request }}'
+        AGY_MAX_MODEL_CALLS: '${{ inputs.max-model-calls }}'
+        AGY_MAX_TOOL_CALLS: '${{ inputs.max-tool-calls }}'
+        AGY_MAX_INPUT_TOKENS: '${{ inputs.max-input-tokens }}'
+        AGY_MAX_OUTPUT_TOKENS: '${{ inputs.max-output-tokens }}'
+        AGY_MAX_TOTAL_TOKENS: '${{ inputs.max-total-tokens }}'
 
     - name: 'Cleanup Isolated Credentials'
       if: always()

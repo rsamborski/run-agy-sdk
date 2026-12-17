@@ -14,9 +14,11 @@
 
 """Unit and security tests for run_agent.py and repository workflow invariants."""
 
+import enum
 import glob
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -24,6 +26,7 @@ import sys
 import tempfile
 import types as pytypes
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -94,6 +97,10 @@ class _FakeHooksModule:
     def pre_tool_call_decide(fn):
         return fn
 
+    @staticmethod
+    def post_tool_call(fn):
+        return fn
+
 
 class _FakeBuiltinTools:
     VIEW_FILE = "view_file"
@@ -109,9 +116,36 @@ class _FakeHookResult:
 
 
 class _FakeToolCall:
-    def __init__(self, name: str, args) -> None:
+    def __init__(self, name: str, args, *, id: str | None = None, step_id: str | None = None) -> None:
         self.name = name
         self.args = args
+        if id is not None:
+            self.id = id
+        if step_id is not None:
+            self.step_id = step_id
+
+
+class _FakeToolResult:
+    """Matches SDK ToolResult delivered to @hooks.post_tool_call (no .args attribute)."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        id: str | None = None,
+        step_id: str | None = None,
+        result=None,
+        error=None,
+        exception=None,
+        is_error: bool = False,
+    ) -> None:
+        self.name = name
+        self.id = id
+        self.step_id = step_id
+        self.result = result
+        self.error = error
+        self.exception = exception
+        self.is_error = is_error
 
 
 class _FakeMcpWithEnv:
@@ -1379,6 +1413,783 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                     },
                     fake_sdk,
                 )
+
+    async def test_main_custom_budget_and_empty_response_cap_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_output = os.path.join(tmp, "github_output.txt")
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GITHUB_OUTPUT": gh_output,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "goal",
+                "AGY_PROMPT": "Inspect repo",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_MAX_MODEL_CALLS": "60",
+                "AGY_MAX_TOOL_CALLS": "120",
+                "AGY_MAX_INPUT_TOKENS": "800000",
+                "AGY_MAX_OUTPUT_TOKENS": "80000",
+            }
+            with mock.patch.object(
+                run_agent,
+                "extract_execution_stats",
+                return_value={"prompt_token_count": 686757},
+            ):
+                stdout, stderr = await self._run_main_with_env(env, fake_sdk)
+
+            budget = fake_sdk["captured"]["config"].kwargs["budget_config"].kwargs
+            self.assertEqual(budget["max_model_calls"], 60)
+            self.assertEqual(budget["max_tool_calls"], 120)
+            self.assertEqual(budget["max_input_tokens"], 800_000)
+            self.assertEqual(budget["max_output_tokens"], 80_000)
+            self.assertEqual(budget["max_total_tokens"], 880_000)
+            self.assertIn('[BUDGET] Execution stats: {"prompt_token_count": 686757}', stdout)
+            self.assertIn("::warning::Antigravity agent session exited with an empty final response", stderr)
+
+            with open(gh_output, encoding="utf-8") as f:
+                out_content = f.read()
+            self.assertIn('stats={"prompt_token_count": 686757}', out_content)
+
+    async def test_main_review_mode_posts_fallback_review_when_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(
+                run_agent,
+                "post_budget_cap_fallback_review",
+                return_value="created_comment_review",
+            ) as mock_fallback:
+                await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_called_once()
+            call_args = mock_fallback.call_args.args
+            self.assertEqual(call_args[:3], ("rsamborski/run-agy-sdk", "42", "ghs-tok"))
+            self.assertIn("empty final response", call_args[3])
+
+    async def test_main_review_mode_skips_fallback_if_review_already_submitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _SubmittingAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    post_hook = self.config.kwargs["hooks"][1]
+                    await post_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                        )
+                    )
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _SubmittingAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(
+                run_agent, "post_budget_cap_fallback_review"
+            ) as mock_fallback:
+                _, stderr = await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+            self.assertNotIn("empty final response", stderr)
+
+    async def test_main_review_mode_pre_hook_only_does_not_suppress_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _PreHookOnlyAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    guard_hook = self.config.kwargs["hooks"][0]
+                    await guard_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                        )
+                    )
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _PreHookOnlyAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(
+                run_agent,
+                "post_budget_cap_fallback_review",
+                return_value="submitted_pending",
+            ) as mock_fallback:
+                await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_called_once()
+            self.assertTrue(mock_fallback.call_args.kwargs.get("allow_create_new", True))
+
+    async def test_main_review_mode_correlates_tool_result_without_args_via_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _CorrelatedAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                    await pre_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                            id="call-1",
+                        )
+                    )
+                    await post_hook(
+                        _FakeToolResult("github/pull_request_review_write", id="call-1", result={"ok": True})
+                    )
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _CorrelatedAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(run_agent, "post_budget_cap_fallback_review") as mock_fallback:
+                _, stderr = await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+            self.assertNotIn("empty final response", stderr)
+
+    async def test_main_review_mode_ignores_errored_tool_result_and_runs_fallback(self):
+        error_variants = [
+            ("error_str", {"error": "HTTP 422"}),
+            ("exception_obj", {"exception": RuntimeError("timeout")}),
+            ("is_error_flag", {"is_error": True}),
+        ]
+        for label, err_kwargs in error_variants:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+                orig_agent_cls = fake_sdk["Agent"]
+
+                class _ErroredSubmitAgent(orig_agent_cls):
+                    async def chat(self, prompt: str):
+                        pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                        await pre_hook(
+                            _FakeToolCall(
+                                "github/pull_request_review_write",
+                                {
+                                    "owner": "rsamborski",
+                                    "repo": "run-agy-sdk",
+                                    "pullNumber": 42,
+                                    "method": "submit_pending",
+                                    "event": "COMMENT",
+                                },
+                                id="call-err",
+                            )
+                        )
+                        await post_hook(
+                            _FakeToolResult(
+                                "github/pull_request_review_write",
+                                id="call-err",
+                                **err_kwargs,
+                            )
+                        )
+                        return await super().chat(prompt)
+
+                fake_sdk["Agent"] = _ErroredSubmitAgent
+                env = {
+                    "GITHUB_ACTION_PATH": REPO_ROOT,
+                    "GEMINI_API_KEY": "gem-key",
+                    "GITHUB_TOKEN": "ghs-tok",
+                    "AGY_WORKSPACE_DIR": tmp,
+                    "AGY_MODE": "review",
+                    "AGY_PROMPT": "/antigravity-review",
+                    "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                    "AGY_PR_NUMBER": "42",
+                }
+                with mock.patch.object(
+                    run_agent,
+                    "post_budget_cap_fallback_review",
+                    return_value="submitted_pending",
+                ) as mock_fallback:
+                    await self._run_main_with_env(env, fake_sdk)
+                mock_fallback.assert_called_once()
+                self.assertTrue(mock_fallback.call_args.kwargs.get("allow_create_new"))
+
+    async def test_main_review_mode_correlates_unkeyed_tool_result_without_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=[])
+            orig_agent_cls = fake_sdk["Agent"]
+
+            class _UnkeyedAgent(orig_agent_cls):
+                async def chat(self, prompt: str):
+                    pre_hook, post_hook = self.config.kwargs["hooks"][:2]
+                    await pre_hook(
+                        _FakeToolCall(
+                            "github/pull_request_review_write",
+                            {
+                                "owner": "rsamborski",
+                                "repo": "run-agy-sdk",
+                                "pullNumber": 42,
+                                "method": "submit_pending",
+                                "event": "COMMENT",
+                            },
+                        )
+                    )
+                    await post_hook(_FakeToolResult("github/pull_request_review_write"))
+                    return await super().chat(prompt)
+
+            fake_sdk["Agent"] = _UnkeyedAgent
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": tmp,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch.object(run_agent, "post_budget_cap_fallback_review") as mock_fallback:
+                _, stderr = await self._run_main_with_env(env, fake_sdk)
+            mock_fallback.assert_not_called()
+            self.assertNotIn("empty final response", stderr)
+
+
+class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
+    """Unit tests for configurable BudgetConfig parsing, stats extraction, and cap warnings."""
+
+    def test_build_budget_limits_defaults_overrides_and_clamping(self):
+        cases = [
+            (
+                "defaults",
+                {},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 564_000,
+                },
+            ),
+            (
+                "auto_raises_total_tokens_when_input_raised",
+                {"AGY_MAX_INPUT_TOKENS": "1000000"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 1_000_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 1_064_000,
+                },
+            ),
+            (
+                "zero_total_tokens_still_auto_raises_when_input_raised",
+                {"AGY_MAX_INPUT_TOKENS": "1000000", "AGY_MAX_TOTAL_TOKENS": "0"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 1_000_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 1_064_000,
+                },
+            ),
+            (
+                "invalid_total_tokens_still_auto_raises_when_input_raised",
+                {"AGY_MAX_INPUT_TOKENS": "1000000", "AGY_MAX_TOTAL_TOKENS": "bad"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 1_000_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 1_064_000,
+                },
+            ),
+            (
+                "invalid_zero_and_negative_fall_back_to_defaults",
+                {
+                    "AGY_MAX_MODEL_CALLS": "abc",
+                    "AGY_MAX_TOOL_CALLS": "-5",
+                    "AGY_MAX_OUTPUT_TOKENS": "0",
+                },
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 564_000,
+                },
+            ),
+            (
+                "exact_min_and_max_boundaries_accepted",
+                {"AGY_MAX_MODEL_CALLS": "1", "AGY_MAX_TOOL_CALLS": "500"},
+                {
+                    "max_model_calls": 1,
+                    "max_tool_calls": 500,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 564_000,
+                },
+            ),
+            (
+                "explicit_valid_total_tokens_respected",
+                {"AGY_MAX_INPUT_TOKENS": "1000000", "AGY_MAX_TOTAL_TOKENS": "600000"},
+                {
+                    "max_model_calls": 40,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 1_000_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 600_000,
+                },
+            ),
+            (
+                "exceeding_ceiling_clamps",
+                {"AGY_MAX_MODEL_CALLS": "9999", "AGY_MAX_TOTAL_TOKENS": "99999999"},
+                {
+                    "max_model_calls": 200,
+                    "max_tool_calls": 80,
+                    "max_input_tokens": 500_000,
+                    "max_output_tokens": 64_000,
+                    "max_total_tokens": 5_500_000,
+                },
+            ),
+        ]
+        for name, env_vars, expected in cases:
+            with self.subTest(case=name):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env_vars, clear=True),
+                    redirect_stderr(err_buf),
+                ):
+                    self.assertEqual(run_agent.build_budget_limits(), expected)
+                if name in {"defaults", "exact_min_and_max_boundaries_accepted"}:
+                    self.assertEqual(err_buf.getvalue(), "")
+
+    def test_extract_execution_stats_supports_dicts_objects_enums_and_errors(self):
+        class _StopReason(enum.Enum):
+            MAX_TOKENS = "MAX_TOKENS"
+
+        class _FakeUsage:
+            def model_dump(self):
+                return {
+                    "input_tokens": 123_456,
+                    "output_tokens": 4_567,
+                    "latency_s": 1.5,
+                    "bad_nan": math.nan,
+                    "bad_inf": math.inf,
+                    "nested": {"skip": 1},
+                }
+
+        class _ToDictStats:
+            def to_dict(self):
+                return {"tool_calls": 20}
+
+        class _BrokenDump:
+            def model_dump(self):
+                raise RuntimeError("boom")
+
+        agent = pytypes.SimpleNamespace(
+            stats=_ToDictStats(),
+            usage_metadata=pytypes.SimpleNamespace(model_calls=12, _private=99),
+            budget_status=_BrokenDump(),
+        )
+        response = pytypes.SimpleNamespace(
+            usage=_FakeUsage(),
+            stop_reason=_StopReason.MAX_TOKENS,
+            budget_exceeded=True,
+        )
+        stats = run_agent.extract_execution_stats(response, agent)
+        self.assertEqual(
+            stats,
+            {
+                "model_calls": 12,
+                "tool_calls": 20,
+                "input_tokens": 123_456,
+                "output_tokens": 4_567,
+                "latency_s": 1.5,
+                "stop_reason": "MAX_TOKENS",
+                "budget_exceeded": True,
+            },
+        )
+        # Must be strictly valid JSON (allow_nan=False)
+        self.assertTrue(json.dumps(stats, allow_nan=False))
+        self.assertEqual(run_agent.extract_execution_stats(None, None), {})
+
+    def test_extract_execution_stats_reads_agent_conversation_and_preserves_non_none(self):
+        conversation = pytypes.SimpleNamespace(
+            total_usage={
+                "prompt_token_count": 686_757,
+                "cached_content_token_count": 491_374,
+                "candidates_token_count": 3_513,
+                "thoughts_token_count": 29_176,
+            },
+            last_turn_stop_reason="MAX_TOTAL_TOKENS_EXCEEDED",
+        )
+        agent = pytypes.SimpleNamespace(conversation=conversation)
+        # Later container has None for prompt_token_count — must NOT clobber 686_757
+        response = pytypes.SimpleNamespace(
+            usage_metadata={"prompt_token_count": None, "total_token_count": 719_446}
+        )
+        stats = run_agent.extract_execution_stats(response, agent)
+        self.assertEqual(stats["prompt_token_count"], 686_757)
+        self.assertEqual(stats["cached_content_token_count"], 491_374)
+        self.assertEqual(stats["total_token_count"], 719_446)
+        self.assertEqual(stats["stop_reason"], "MAX_TOTAL_TOKENS_EXCEEDED")
+
+    def test_detect_budget_cap_warning_cases(self):
+        limits = dict(run_agent._DEFAULT_BUDGET_LIMITS)
+        cases = [
+            ("healthy_session", {"input_tokens": 100_000, "model_calls": 5}, "Review complete.", None),
+            ("rate_limit_not_misreported", {"stop_reason": "rate_limit"}, "Review complete.", None),
+            ("unlimited_not_misreported", {"finish_reason": "unlimited"}, "Review complete.", None),
+            ("bool_and_inf_counters_ignored", {"model_calls": True, "input_tokens": math.inf}, "Review complete.", None),
+            ("budget_exceeded_flag", {"budget_exceeded": True}, "Partial", "budget_exceeded=True"),
+            ("stop_reason_budget", {"stop_reason": "BUDGET_EXHAUSTED"}, "Partial", "stop_reason='BUDGET_EXHAUSTED'"),
+            ("stop_reason_max_tokens", {"stop_reason": "MAX_TOKENS"}, "Partial", "stop_reason='MAX_TOKENS'"),
+            ("stop_reason_max_total_tokens_exceeded", {"stop_reason": "MAX_TOTAL_TOKENS_EXCEEDED"}, "Partial", "MAX_TOTAL_TOKENS_EXCEEDED"),
+            (
+                "cached_usage_below_net_input_limit_ok",
+                {
+                    "prompt_token_count": 686_757,
+                    "cached_content_token_count": 491_374,
+                    "candidates_token_count": 3_513,
+                    "thoughts_token_count": 29_176,
+                    "total_token_count": 719_446,
+                },
+                "Review complete.",
+                None,
+            ),
+            (
+                "net_uncached_prompt_tokens_exact_boundary",
+                {"prompt_token_count": 850_000, "cached_content_token_count": 350_000},
+                "Partial",
+                "net_input_tokens=500000 reached max_input_tokens=500000",
+            ),
+            (
+                "sdk_candidates_only_exact_boundary",
+                {"candidates_token_count": 64_000},
+                "Partial",
+                "net_output_tokens=64000 reached max_output_tokens=64000",
+            ),
+            (
+                "sdk_candidates_plus_thoughts_exact_boundary",
+                {"candidates_token_count": 40_000, "thoughts_token_count": 24_000},
+                "Partial",
+                "net_output_tokens=64000 reached max_output_tokens=64000",
+            ),
+            (
+                "sdk_net_total_exact_boundary",
+                {"prompt_token_count": 500_001, "cached_content_token_count": 1, "candidates_token_count": 64_000},
+                "Partial",
+                "net_total_tokens=564000 reached max_total_tokens=564000",
+            ),
+            ("input_tokens_reached", {"input_tokens": 500_000}, "Partial", "input_tokens=500000 reached max_input_tokens=500000"),
+            ("model_calls_reached", {"model_calls": 40}, "Partial", "model_calls=40 reached max_model_calls=40"),
+            ("empty_final_response", {}, "   ", "empty final response"),
+        ]
+        for name, stats, full_text, expected_substr in cases:
+            with self.subTest(case=name):
+                warning = run_agent.detect_budget_cap_warning(stats, limits, full_text)
+                if expected_substr is None:
+                    self.assertIsNone(warning)
+                else:
+                    self.assertIsNotNone(warning)
+                    self.assertIn(expected_substr, warning)
+
+        # No spurious empty-response warning when review was already submitted cleanly
+        self.assertIsNone(
+            run_agent.detect_budget_cap_warning({}, limits, "", review_submitted=True)
+        )
+
+    def test_post_budget_cap_fallback_review_submits_existing_pending_review(self):
+        requests_made: list[tuple[str, str, dict | None]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: object) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            requests_made.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": 101, "state": "COMMENTED"}, {"id": 202, "state": "PENDING"}])
+            return _FakeResp({"id": 202, "state": "COMMENTED"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk",
+                "42",
+                "ghs-secret-token",
+                "Hit max_input_tokens",
+                {"prompt_token_count": 500000},
+            )
+
+        self.assertEqual(outcome, "submitted_pending")
+        self.assertEqual(len(requests_made), 2)
+        self.assertEqual(requests_made[0][0], "GET")
+        self.assertIn("/repos/rsamborski/run-agy-sdk/pulls/42/reviews", requests_made[0][1])
+        self.assertEqual(requests_made[1][0], "POST")
+        self.assertTrue(requests_made[1][1].endswith("/pulls/42/reviews/202/events"))
+        self.assertEqual(requests_made[1][2]["event"], "COMMENT")
+        self.assertIn("Hit max_input_tokens", requests_made[1][2]["body"])
+        self.assertIn("500000", requests_made[1][2]["body"])
+
+    def test_post_budget_cap_fallback_review_creates_comment_review_when_no_pending(self):
+        requests_made: list[tuple[str, str, dict | None]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: object) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            requests_made.append((req.get_method(), req.full_url, body))
+            if req.get_method() == "GET":
+                return _FakeResp([{"id": 101, "state": "COMMENTED"}])
+            return _FakeResp({"id": 303, "state": "COMMENTED"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk",
+                "42",
+                "ghs-secret-token",
+                "Empty final response",
+                {},
+            )
+
+        self.assertEqual(outcome, "created_comment_review")
+        self.assertEqual(len(requests_made), 2)
+        self.assertTrue(requests_made[1][1].endswith("/pulls/42/reviews"))
+        self.assertEqual(requests_made[1][2]["event"], "COMMENT")
+        self.assertIn("Empty final response", requests_made[1][2]["body"])
+
+    def test_is_review_submission_tool_call_cases(self):
+        cases = [
+            ("create_pending_without_event", "github/pull_request_review_write", {"method": "create"}, False),
+            ("create_with_event", "github/pull_request_review_write", {"method": "create", "event": "COMMENT"}, True),
+            ("delete_pending_with_event_false", "github/pull_request_review_write", {"method": "delete_pending", "event": "COMMENT"}, False),
+            ("submit_pending_direct", "pull_request_review_write", {"method": "submit_pending"}, True),
+            ("legacy_submit_pending", "github/submit_pending_pull_request_review", {}, True),
+            (
+                "wrapped_call_mcp_tool_pascal",
+                "call_mcp_tool",
+                {"ServerName": "github", "ToolName": "pull_request_review_write", "Arguments": {"method": "submit_pending"}},
+                True,
+            ),
+            (
+                "wrapped_call_mcp_tool_conflicting_tool_names_false",
+                "call_mcp_tool",
+                {"ServerName": "github", "ToolName": "pull_request_review_write", "tool_name": "pull_request_read", "Arguments": {"method": "submit_pending"}},
+                False,
+            ),
+            (
+                "wrapped_call_mcp_tool_lower_create",
+                "call_mcp_tool",
+                {"server_name": "github", "tool_name": "pull_request_review_write", "arguments": {"method": "create"}},
+                False,
+            ),
+            ("unrelated_tool", "github/pull_request_read", {"method": "get"}, False),
+            ("wrapped_missing_tool_name", "call_mcp_tool", {"ServerName": "github"}, False),
+            ("non_str_tool_name", 123, {"method": "submit_pending"}, False),
+            ("non_dict_args", "pull_request_review_write", "not-a-dict", False),
+        ]
+        for name, tool_name, tool_args, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    run_agent._is_review_submission_tool_call(tool_name, tool_args),
+                    expected,
+                )
+
+    def test_post_budget_cap_fallback_review_skips_invalid_inputs_and_handles_errors(self):
+        invalid_cases = [
+            ("missing_repo", "", "42", "tok"),
+            ("bad_repo_format", "no-slash", "42", "tok"),
+            ("traversal_repo", "../evil/repo", "42", "tok"),
+            ("dotdot_owner", "../repo", "42", "tok"),
+            ("dotdot_repo", "owner/..", "42", "tok"),
+            ("zero_pr", "rsamborski/run-agy-sdk", "0", "tok"),
+            ("unicode_digit_pr", "rsamborski/run-agy-sdk", "²", "tok"),
+            ("non_digit_pr", "rsamborski/run-agy-sdk", "42abc", "tok"),
+            ("empty_token", "rsamborski/run-agy-sdk", "42", ""),
+        ]
+        for name, repo, pr, tok in invalid_cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    run_agent.post_budget_cap_fallback_review(repo, pr, tok, "warn", {}),
+                    "skipped",
+                )
+
+        # Unserializable stats (e.g. NaN) must fail cleanly inside try/except
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                run_agent.post_budget_cap_fallback_review(
+                    "rsamborski/run-agy-sdk", "42", "ghs-tok", "warn", {"x": math.nan}
+                ),
+                "failed",
+            )
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=OSError("network down")),
+            redirect_stderr(stderr_buf),
+        ):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk", "42", "ghs-NEVER-LEAK", "warn", {}
+            )
+        self.assertEqual(outcome, "failed")
+        self.assertIn("::warning::", stderr_buf.getvalue())
+        self.assertNotIn("ghs-NEVER-LEAK", stderr_buf.getvalue())
+
+        # HTTPError includes status code without leaking token
+        http_err = urllib.error.HTTPError(
+            "https://api.github.com/repos/rsamborski/run-agy-sdk/pulls/42/reviews",
+            422,
+            "Unprocessable Entity",
+            hdrs={},  # type: ignore[arg-type]
+            fp=None,
+        )
+        http_stderr = io.StringIO()
+        try:
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=http_err),
+                redirect_stderr(http_stderr),
+            ):
+                self.assertEqual(
+                    run_agent.post_budget_cap_fallback_review(
+                        "rsamborski/run-agy-sdk", "42", "ghs-NEVER-LEAK", "warn", {}
+                    ),
+                    "failed",
+                )
+        finally:
+            http_err.close()
+        self.assertIn("HTTP 422", http_stderr.getvalue())
+        self.assertNotIn("ghs-NEVER-LEAK", http_stderr.getvalue())
+
+    def test_post_budget_cap_fallback_review_paginates_and_respects_allow_create_new(self):
+        requests_made: list[tuple[str, str]] = []
+
+        class _FakePagedResp:
+            def __init__(self, payload: object, link_header: str = "") -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+                self.headers = {"Link": link_header} if link_header else {}
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        page2_url = "https://api.github.com/repos/rsamborski/run-agy-sdk/pulls/42/reviews?per_page=100&page=2"
+
+        def _fake_urlopen(req, timeout=None):
+            requests_made.append((req.get_method(), req.full_url))
+            if req.get_method() == "GET" and "page=2" not in req.full_url:
+                return _FakePagedResp(
+                    [{"id": 101, "state": "COMMENTED"}],
+                    link_header=f'<{page2_url}>; rel="next"',
+                )
+            if req.get_method() == "GET" and "page=2" in req.full_url:
+                return _FakePagedResp([{"id": 505, "state": "PENDING"}])
+            return _FakePagedResp({"id": 505, "state": "COMMENTED"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            outcome = run_agent.post_budget_cap_fallback_review(
+                "rsamborski/run-agy-sdk",
+                "42",
+                "ghs-tok",
+                "Hit cap",
+                {},
+                allow_create_new=False,
+            )
+        self.assertEqual(outcome, "submitted_pending")
+        self.assertEqual(len(requests_made), 3)
+        self.assertTrue(requests_made[2][1].endswith("/pulls/42/reviews/505/events"))
+
+        # Cross-origin Link rel="next" must be ignored (SSRF protection)
+        evil_urls_seen: list[str] = []
+
+        def _fake_urlopen_evil_link(req, timeout=None):
+            evil_urls_seen.append(req.full_url)
+            return _FakePagedResp(
+                [{"id": 101, "state": "COMMENTED"}],
+                link_header='<https://evil.example/reviews?page=2>; rel="next"',
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_evil_link):
+            self.assertEqual(
+                run_agent.post_budget_cap_fallback_review(
+                    "rsamborski/run-agy-sdk",
+                    "42",
+                    "ghs-tok",
+                    "Hit cap",
+                    {},
+                    allow_create_new=False,
+                ),
+                "skipped_no_pending",
+            )
+        self.assertEqual(len(evil_urls_seen), 1)
+        self.assertTrue(evil_urls_seen[0].startswith("https://api.github.com/"))
 
 
 class TestWorkflowSecurityInvariants(unittest.TestCase):
