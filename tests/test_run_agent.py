@@ -474,6 +474,69 @@ class TestSecurityHelpers(unittest.TestCase):
             with mock.patch.object(os.path, "commonpath", side_effect=_commonpath_with_drive_mismatch):
                 self.assertTrue(run_agent.is_path_within_allowed_dirs(schema_file, ws, (mcp_root,)))
 
+    def test_brain_step_output_allowed_only_for_view_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "workspace")
+            brain_root = os.path.join(tmp, "app_data", "brain")
+            step_dir = os.path.join(brain_root, "conv-123", ".system_generated", "steps", "7")
+            logs_dir = os.path.join(brain_root, "conv-123", ".system_generated", "logs")
+            os.makedirs(ws)
+            os.makedirs(step_dir)
+            os.makedirs(logs_dir)
+
+            step_output = os.path.join(step_dir, "output.txt")
+            step_other = os.path.join(step_dir, "other.txt")
+            transcript = os.path.join(logs_dir, "transcript.jsonl")
+            outside_secret = os.path.join(tmp, "secret.txt")
+            for p in (step_output, step_other, transcript, outside_secret):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("data")
+
+            symlink_escape = os.path.join(
+                brain_root, "conv-123", ".system_generated", "steps", "8"
+            )
+            os.makedirs(os.path.dirname(symlink_escape), exist_ok=True)
+            os.symlink(tmp, symlink_escape)
+
+            step_pattern = os.path.join(
+                os.path.realpath(brain_root), run_agent._BRAIN_STEP_OUTPUT_SUFFIX
+            )
+            readonly_dirs = (step_pattern,)
+
+            view_dirs = run_agent._extra_allowed_dirs_for_tool("view_file", readonly_dirs)
+            find_dirs = run_agent._extra_allowed_dirs_for_tool("find_file", readonly_dirs)
+            edit_dirs = run_agent._extra_allowed_dirs_for_tool("edit_file", readonly_dirs)
+
+            self.assertTrue(run_agent.is_path_within_allowed_dirs(step_output, ws, view_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_output, ws, find_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_output, ws, edit_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_other, ws, view_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(transcript, ws, view_dirs))
+            self.assertFalse(
+                run_agent.is_path_within_allowed_dirs(
+                    os.path.join(symlink_escape, "secret.txt"), ws, view_dirs
+                )
+            )
+
+    def test_truncate_description_caps_oversized_pr_body(self):
+        short = "Short PR body"
+        self.assertEqual(run_agent.truncate_description(short), short)
+
+        huge = "A" * (run_agent.MAX_DESCRIPTION_CHARS + 500)
+        truncated = run_agent.truncate_description(huge)
+        self.assertIn("description truncated for token budget", truncated)
+        self.assertLess(len(truncated), len(huge))
+
+        prompt = run_agent.build_user_turn_prompt(
+            "/antigravity-review",
+            is_slash_command=True,
+            title="Bump deps",
+            description=huge,
+            additional_context="",
+            delimiter_tag="untrusted_context_1234",
+        )
+        self.assertIn("description truncated for token budget", prompt)
+
     def test_neutralize_untrusted_workspace_configs(self):
         with tempfile.TemporaryDirectory() as ws:
             os.makedirs(os.path.join(ws, ".agents"))

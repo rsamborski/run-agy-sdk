@@ -209,11 +209,25 @@ def resolve_app_data_dir(raw_app_data_dir: str | None = None) -> str:
     return os.path.realpath(os.path.expanduser(base))
 
 
+_BRAIN_STEP_OUTPUT_SUFFIX = os.path.join(
+    "*", ".system_generated", "steps", "*", "output.txt"
+)
+MAX_DESCRIPTION_CHARS = 6_000
+
+
 def _extra_allowed_dirs_for_tool(
     tool_name: str, allowed_readonly_dirs: tuple[str, ...]
 ) -> tuple[str, ...]:
     """Return extra allowed directories only for read-only filesystem tools."""
-    return allowed_readonly_dirs if tool_name in _READ_ONLY_FILESYSTEM_TOOLS else ()
+    if tool_name not in _READ_ONLY_FILESYSTEM_TOOLS:
+        return ()
+    if tool_name == "view_file":
+        return allowed_readonly_dirs
+    return tuple(
+        d
+        for d in allowed_readonly_dirs
+        if not d.endswith(f"{os.sep}{_BRAIN_STEP_OUTPUT_SUFFIX}")
+    )
 
 
 def _is_within_brain_mcp_dir(candidate: str, brain_dir_real: str) -> bool:
@@ -225,6 +239,24 @@ def _is_within_brain_mcp_dir(candidate: str, brain_dir_real: str) -> bool:
         return False
     parts = rel.split(os.sep)
     return len(parts) >= 2 and parts[0] not in ("", ".", "..") and parts[1] == "mcp"
+
+
+def _is_within_brain_step_output(candidate: str, brain_dir_real: str) -> bool:
+    """Return True iff candidate is <brain_dir>/<id>/.system_generated/steps/<step>/output.txt."""
+    if os.path.commonpath([brain_dir_real, candidate]) != brain_dir_real:
+        return False
+    rel = os.path.relpath(candidate, brain_dir_real)
+    if rel in (".", ".."):
+        return False
+    parts = rel.split(os.sep)
+    return (
+        len(parts) == 5
+        and parts[0] not in ("", ".", "..")
+        and parts[1] == ".system_generated"
+        and parts[2] == "steps"
+        and parts[3] not in ("", ".", "..")
+        and parts[4] == "output.txt"
+    )
 
 
 def is_path_within_allowed_dirs(
@@ -246,6 +278,7 @@ def is_path_within_allowed_dirs(
         return False
 
     wildcard_suffix = f"{os.sep}*{os.sep}mcp"
+    step_output_suffix = f"{os.sep}{_BRAIN_STEP_OUTPUT_SUFFIX}"
     for allowed_dir in (ws_real, *extra_allowed_dirs):
         if not allowed_dir:
             continue
@@ -256,6 +289,14 @@ def is_path_within_allowed_dirs(
                     continue
                 base_real = os.path.realpath(prefix)
                 if _is_within_brain_mcp_dir(candidate, base_real):
+                    return True
+                continue
+            if allowed_dir.endswith(step_output_suffix):
+                prefix = allowed_dir[: -len(step_output_suffix)]
+                if not prefix:
+                    continue
+                base_real = os.path.realpath(prefix)
+                if _is_within_brain_step_output(candidate, base_real):
                     return True
                 continue
             allowed_real = os.path.realpath(allowed_dir)
@@ -376,6 +417,19 @@ def interpolate_trusted_system_prompt(
     return re.sub(r"!\{\s*echo\s+\$([A-Za-z0-9_]+)\s*\}", replace_env_var, raw_prompt)
 
 
+def truncate_description(
+    description: str, max_chars: int = MAX_DESCRIPTION_CHARS
+) -> str:
+    """Cap oversized PR/issue descriptions (e.g. Dependabot HTML release notes) to save tokens."""
+    stripped = description.strip()
+    if len(stripped) <= max_chars:
+        return stripped
+    return (
+        f"{stripped[:max_chars]}\n\n"
+        f"[... description truncated for token budget; original length: {len(stripped)} chars]"
+    )
+
+
 def build_user_turn_prompt(
     prompt_text: str,
     *,
@@ -402,7 +456,9 @@ def build_user_turn_prompt(
     if title.strip():
         untrusted_fields.append(f"Title:\n{clean(title)}")
     if description.strip():
-        untrusted_fields.append(f"Description:\n{clean(description)}")
+        untrusted_fields.append(
+            f"Description:\n{clean(truncate_description(description))}"
+        )
     if additional_context.strip() and (
         is_slash_command or additional_context.strip() != prompt_text.strip()
     ):
@@ -1548,11 +1604,17 @@ async def main() -> None:
                 enable_subagents=False,
             )
 
+        brain_real = os.path.realpath(os.path.join(app_data_dir, "brain"))
         mcp_schema_dir = os.path.realpath(os.path.join(app_data_dir, "mcp"))
-        brain_mcp_schema_pattern = os.path.join(
-            os.path.realpath(os.path.join(app_data_dir, "brain")), "*", "mcp"
+        brain_mcp_schema_pattern = os.path.join(brain_real, "*", "mcp")
+        brain_step_output_pattern = os.path.join(
+            brain_real, _BRAIN_STEP_OUTPUT_SUFFIX
         )
-        allowed_readonly_dirs = (mcp_schema_dir, brain_mcp_schema_pattern)
+        allowed_readonly_dirs = (
+            mcp_schema_dir,
+            brain_mcp_schema_pattern,
+            brain_step_output_pattern,
+        )
 
         workspace_policies = _as_policy_list(policy.workspace_only([workspace_real]))
         fs_realpath_denies = [
