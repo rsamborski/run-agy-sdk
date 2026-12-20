@@ -26,7 +26,8 @@ import tempfile
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, TypedDict
 
 if sys.version_info < (3, 11):
     print(
@@ -362,8 +363,18 @@ def neutralize_untrusted_workspace_configs(workspace_real: str) -> list[str]:
     return removed
 
 
+class TrustedMetadata(TypedDict, total=False):
+    """Allowlisted GitHub Actions runner metadata passed into prompts."""
+
+    REPOSITORY: str
+    PULL_REQUEST_NUMBER: str
+    ISSUE_NUMBER: str
+    EVENT_NAME: str
+    IS_PULL_REQUEST: str
+
+
 def interpolate_trusted_system_prompt(
-    raw_prompt: str, trusted_metadata: dict[str, str]
+    raw_prompt: str, trusted_metadata: Mapping[str, str]
 ) -> str:
     """Interpolate only allowlisted trusted runner metadata into system_instructions."""
 
@@ -384,7 +395,7 @@ def build_user_turn_prompt(
     description: str,
     additional_context: str,
     delimiter_tag: str,
-    trusted_metadata: dict[str, str] | None = None,
+    trusted_metadata: TrustedMetadata | None = None,
 ) -> str:
     """Place trusted run metadata and delimited untrusted PR/issue data in user-turn input."""
 
@@ -1424,7 +1435,7 @@ async def main() -> None:
     )
     command_name = ""
 
-    trusted_metadata = {
+    trusted_metadata: TrustedMetadata = {
         "REPOSITORY": repository,
         "PULL_REQUEST_NUMBER": pr_number,
         "ISSUE_NUMBER": pr_number or issue_number,
