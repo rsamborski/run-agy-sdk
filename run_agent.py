@@ -384,8 +384,9 @@ def build_user_turn_prompt(
     description: str,
     additional_context: str,
     delimiter_tag: str,
+    trusted_metadata: dict[str, str] | None = None,
 ) -> str:
-    """Place untrusted PR/issue title, body, and context strictly in delimited user-turn input."""
+    """Place trusted run metadata and delimited untrusted PR/issue data in user-turn input."""
 
     def clean(val: str) -> str:
         return val.replace(delimiter_tag, "untrusted_context_redacted").strip()
@@ -397,6 +398,30 @@ def build_user_turn_prompt(
         sections.append(
             f"<{delimiter_tag}_goal>\n{clean(prompt_text)}\n</{delimiter_tag}_goal>"
         )
+
+    if trusted_metadata:
+        meta_lines: list[str] = []
+        if trusted_metadata.get("REPOSITORY"):
+            meta_lines.append(f"- GitHub Repository: {trusted_metadata['REPOSITORY']}")
+        if trusted_metadata.get("PULL_REQUEST_NUMBER"):
+            meta_lines.append(
+                f"- Pull Request Number: {trusted_metadata['PULL_REQUEST_NUMBER']}"
+            )
+        if trusted_metadata.get("ISSUE_NUMBER") and (
+            trusted_metadata.get("ISSUE_NUMBER")
+            != trusted_metadata.get("PULL_REQUEST_NUMBER")
+        ):
+            meta_lines.append(
+                f"- Issue/PR Number: {trusted_metadata['ISSUE_NUMBER']}"
+            )
+        if trusted_metadata.get("EVENT_NAME"):
+            meta_lines.append(f"- Event Name: {trusted_metadata['EVENT_NAME']}")
+        if trusted_metadata.get("IS_PULL_REQUEST"):
+            meta_lines.append(
+                f"- Is Pull Request: {trusted_metadata['IS_PULL_REQUEST']}"
+            )
+        if meta_lines:
+            sections.append("Trusted Context:\n" + "\n".join(meta_lines))
 
     untrusted_fields: list[str] = []
     if title.strip():
@@ -1399,6 +1424,14 @@ async def main() -> None:
     )
     command_name = ""
 
+    trusted_metadata = {
+        "REPOSITORY": repository,
+        "PULL_REQUEST_NUMBER": pr_number,
+        "ISSUE_NUMBER": pr_number or issue_number,
+        "EVENT_NAME": event_name,
+        "IS_PULL_REQUEST": is_pull_request,
+    }
+
     if prompt_text.startswith("/"):
         command_name = prompt_text[1:]
         if not validate_command_name(command_name):
@@ -1426,13 +1459,6 @@ async def main() -> None:
             print(f"::error::Custom command file has empty prompt: {command_file}")
             sys.exit(1)
 
-        trusted_metadata = {
-            "REPOSITORY": repository,
-            "PULL_REQUEST_NUMBER": pr_number,
-            "ISSUE_NUMBER": pr_number or issue_number,
-            "EVENT_NAME": event_name,
-            "IS_PULL_REQUEST": is_pull_request,
-        }
         system_instructions = interpolate_trusted_system_prompt(
             raw_prompt, trusted_metadata
         )
@@ -1444,6 +1470,7 @@ async def main() -> None:
         description=description,
         additional_context=additional_context,
         delimiter_tag=delimiter_tag,
+        trusted_metadata=trusted_metadata,
     )
 
     is_review_mode = mode == "review" or command_name == "antigravity-review"
