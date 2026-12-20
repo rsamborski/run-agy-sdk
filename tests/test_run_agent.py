@@ -522,25 +522,6 @@ class TestSecurityHelpers(unittest.TestCase):
                 )
             )
 
-    def test_truncate_description_caps_oversized_pr_body(self):
-        short = "Short PR body"
-        self.assertEqual(run_agent.truncate_description(short), short)
-
-        huge = "A" * (run_agent.MAX_DESCRIPTION_CHARS + 500)
-        truncated = run_agent.truncate_description(huge)
-        self.assertIn("description truncated for token budget", truncated)
-        self.assertLess(len(truncated), len(huge))
-
-        prompt = run_agent.build_user_turn_prompt(
-            "/antigravity-review",
-            is_slash_command=True,
-            title="Bump deps",
-            description=huge,
-            additional_context="",
-            delimiter_tag="untrusted_context_1234",
-        )
-        self.assertIn("description truncated for token budget", prompt)
-
     def test_neutralize_untrusted_workspace_configs(self):
         with tempfile.TemporaryDirectory() as ws:
             os.makedirs(os.path.join(ws, ".agents"))

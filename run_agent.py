@@ -212,7 +212,6 @@ def resolve_app_data_dir(raw_app_data_dir: str | None = None) -> str:
 _BRAIN_STEP_OUTPUT_SUFFIX = os.path.join(
     "*", ".system_generated", "steps", "*", "output.txt"
 )
-MAX_DESCRIPTION_CHARS = 6_000
 
 
 class ReadonlyPathRule(NamedTuple):
@@ -425,19 +424,6 @@ def interpolate_trusted_system_prompt(
     return re.sub(r"!\{\s*echo\s+\$([A-Za-z0-9_]+)\s*\}", replace_env_var, raw_prompt)
 
 
-def truncate_description(
-    description: str, max_chars: int = MAX_DESCRIPTION_CHARS
-) -> str:
-    """Cap oversized PR/issue descriptions (e.g. Dependabot HTML release notes) to save tokens."""
-    stripped = description.strip()
-    if len(stripped) <= max_chars:
-        return stripped
-    return (
-        f"{stripped[:max_chars]}\n\n"
-        f"[... description truncated for token budget; original length: {len(stripped)} chars]"
-    )
-
-
 def build_user_turn_prompt(
     prompt_text: str,
     *,
@@ -464,9 +450,7 @@ def build_user_turn_prompt(
     if title.strip():
         untrusted_fields.append(f"Title:\n{clean(title)}")
     if description.strip():
-        untrusted_fields.append(
-            f"Description:\n{clean(truncate_description(description))}"
-        )
+        untrusted_fields.append(f"Description:\n{clean(description)}")
     if additional_context.strip() and (
         is_slash_command or additional_context.strip() != prompt_text.strip()
     ):
