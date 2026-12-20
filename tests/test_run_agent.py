@@ -501,7 +501,11 @@ class TestSecurityHelpers(unittest.TestCase):
             step_pattern = os.path.join(
                 os.path.realpath(brain_root), run_agent._BRAIN_STEP_OUTPUT_SUFFIX
             )
-            readonly_dirs = (step_pattern,)
+            readonly_dirs = (
+                run_agent.ReadonlyPathRule(
+                    step_pattern, tools=frozenset({"view_file"})
+                ),
+            )
 
             view_dirs = run_agent._extra_allowed_dirs_for_tool("view_file", readonly_dirs)
             find_dirs = run_agent._extra_allowed_dirs_for_tool("find_file", readonly_dirs)

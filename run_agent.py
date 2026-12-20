@@ -26,7 +26,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 if sys.version_info < (3, 11):
     print(
@@ -215,48 +215,64 @@ _BRAIN_STEP_OUTPUT_SUFFIX = os.path.join(
 MAX_DESCRIPTION_CHARS = 6_000
 
 
+class ReadonlyPathRule(NamedTuple):
+    """Read-only filesystem allowlist entry scoped to specific built-in tools."""
+
+    pattern: str
+    tools: frozenset[str] = _READ_ONLY_FILESYSTEM_TOOLS
+
+
 def _extra_allowed_dirs_for_tool(
-    tool_name: str, allowed_readonly_dirs: tuple[str, ...]
+    tool_name: str, readonly_rules: tuple[ReadonlyPathRule | str, ...]
 ) -> tuple[str, ...]:
-    """Return extra allowed directories only for read-only filesystem tools."""
+    """Return extra allowed directories only for matching read-only filesystem tools."""
     if tool_name not in _READ_ONLY_FILESYSTEM_TOOLS:
         return ()
-    if tool_name == "view_file":
-        return allowed_readonly_dirs
-    return tuple(
-        d
-        for d in allowed_readonly_dirs
-        if not d.endswith(f"{os.sep}{_BRAIN_STEP_OUTPUT_SUFFIX}")
-    )
+    result: list[str] = []
+    for entry in readonly_rules:
+        if isinstance(entry, str):
+            result.append(entry)
+        elif tool_name in entry.tools:
+            result.append(entry.pattern)
+    return tuple(result)
+
+
+def _relative_brain_parts(candidate: str, brain_dir_real: str) -> list[str] | None:
+    """Return relative path components under brain_dir_real, or None if outside."""
+    if os.path.commonpath([brain_dir_real, candidate]) != brain_dir_real:
+        return None
+    rel = os.path.relpath(candidate, brain_dir_real)
+    if rel in (".", ".."):
+        return None
+    return rel.split(os.sep)
 
 
 def _is_within_brain_mcp_dir(candidate: str, brain_dir_real: str) -> bool:
     """Return True iff candidate resolves inside <brain_dir>/<conversation_id>/mcp."""
-    if os.path.commonpath([brain_dir_real, candidate]) != brain_dir_real:
-        return False
-    rel = os.path.relpath(candidate, brain_dir_real)
-    if rel in (".", ".."):
-        return False
-    parts = rel.split(os.sep)
-    return len(parts) >= 2 and parts[0] not in ("", ".", "..") and parts[1] == "mcp"
+    parts = _relative_brain_parts(candidate, brain_dir_real)
+    return bool(
+        parts and len(parts) >= 2 and parts[0] not in ("", ".", "..") and parts[1] == "mcp"
+    )
 
 
 def _is_within_brain_step_output(candidate: str, brain_dir_real: str) -> bool:
     """Return True iff candidate is <brain_dir>/<id>/.system_generated/steps/<step>/output.txt."""
-    if os.path.commonpath([brain_dir_real, candidate]) != brain_dir_real:
-        return False
-    rel = os.path.relpath(candidate, brain_dir_real)
-    if rel in (".", ".."):
-        return False
-    parts = rel.split(os.sep)
-    return (
-        len(parts) == 5
+    parts = _relative_brain_parts(candidate, brain_dir_real)
+    return bool(
+        parts
+        and len(parts) == 5
         and parts[0] not in ("", ".", "..")
         and parts[1] == ".system_generated"
         and parts[2] == "steps"
         and parts[3] not in ("", ".", "..")
         and parts[4] == "output.txt"
     )
+
+
+_BRAIN_WILDCARD_RULES = (
+    (f"{os.sep}*{os.sep}mcp", _is_within_brain_mcp_dir),
+    (f"{os.sep}{_BRAIN_STEP_OUTPUT_SUFFIX}", _is_within_brain_step_output),
+)
 
 
 def is_path_within_allowed_dirs(
@@ -277,27 +293,19 @@ def is_path_within_allowed_dirs(
     except (ValueError, OSError):
         return False
 
-    wildcard_suffix = f"{os.sep}*{os.sep}mcp"
-    step_output_suffix = f"{os.sep}{_BRAIN_STEP_OUTPUT_SUFFIX}"
     for allowed_dir in (ws_real, *extra_allowed_dirs):
         if not allowed_dir:
             continue
         try:
-            if allowed_dir.endswith(wildcard_suffix):
-                prefix = allowed_dir[: -len(wildcard_suffix)]
-                if not prefix:
-                    continue
-                base_real = os.path.realpath(prefix)
-                if _is_within_brain_mcp_dir(candidate, base_real):
-                    return True
-                continue
-            if allowed_dir.endswith(step_output_suffix):
-                prefix = allowed_dir[: -len(step_output_suffix)]
-                if not prefix:
-                    continue
-                base_real = os.path.realpath(prefix)
-                if _is_within_brain_step_output(candidate, base_real):
-                    return True
+            matched_wildcard = False
+            for suffix, predicate in _BRAIN_WILDCARD_RULES:
+                if allowed_dir.endswith(suffix):
+                    matched_wildcard = True
+                    prefix = allowed_dir[: -len(suffix)]
+                    if prefix and predicate(candidate, os.path.realpath(prefix)):
+                        return True
+                    break
+            if matched_wildcard:
                 continue
             allowed_real = os.path.realpath(allowed_dir)
             if os.path.commonpath([allowed_real, candidate]) == allowed_real:
@@ -1611,9 +1619,12 @@ async def main() -> None:
             brain_real, _BRAIN_STEP_OUTPUT_SUFFIX
         )
         allowed_readonly_dirs = (
-            mcp_schema_dir,
-            brain_mcp_schema_pattern,
-            brain_step_output_pattern,
+            ReadonlyPathRule(mcp_schema_dir),
+            ReadonlyPathRule(brain_mcp_schema_pattern),
+            ReadonlyPathRule(
+                brain_step_output_pattern,
+                tools=frozenset({"view_file"}),
+            ),
         )
 
         workspace_policies = _as_policy_list(policy.workspace_only([workspace_real]))
