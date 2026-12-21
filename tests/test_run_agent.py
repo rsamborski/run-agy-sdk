@@ -549,6 +549,83 @@ class TestSecurityHelpers(unittest.TestCase):
         self.assertIn(f"<{tag}_goal>\nFix bug #1\n</{tag}_goal>", goal_prompt)
         self.assertNotIn(f"<{tag}>\n", goal_prompt)
 
+    def test_builtin_command_system_instructions_static_for_caching(self):
+        for fname in ("antigravity-review.toml", "antigravity-invoke.toml"):
+            cmd_path = os.path.join(REPO_ROOT, ".github", "commands", fname)
+            with open(cmd_path, "rb") as f:
+                raw_prompt = run_agent.load_toml(f)["prompt"]
+
+            first = run_agent.interpolate_trusted_system_prompt(
+                raw_prompt,
+                {
+                    "REPOSITORY": "owner/repo-a",
+                    "PULL_REQUEST_NUMBER": "10",
+                    "ISSUE_NUMBER": "10",
+                    "EVENT_NAME": "pull_request",
+                    "IS_PULL_REQUEST": "true",
+                },
+            )
+            second = run_agent.interpolate_trusted_system_prompt(
+                raw_prompt,
+                {
+                    "REPOSITORY": "other/repo-b",
+                    "PULL_REQUEST_NUMBER": "999",
+                    "ISSUE_NUMBER": "999",
+                    "EVENT_NAME": "issues",
+                    "IS_PULL_REQUEST": "false",
+                },
+            )
+            self.assertEqual(first, second, f"{fname} should be static across runs")
+            self.assertNotIn("!{", raw_prompt)
+
+        tag = "untrusted_context_deadbeef12345678"
+        typed_meta: run_agent.TrustedMetadata = {
+            "REPOSITORY": "owner/repo-a",
+            "PULL_REQUEST_NUMBER": "42",
+            "ISSUE_NUMBER": "42",
+            "EVENT_NAME": "pull_request",
+            "IS_PULL_REQUEST": "true",
+        }
+        self.assertEqual(
+            run_agent.interpolate_trusted_system_prompt("static", typed_meta),
+            "static",
+        )
+        user_prompt = run_agent.build_user_turn_prompt(
+            "/antigravity-review",
+            is_slash_command=True,
+            title="PR title",
+            description="PR body",
+            additional_context="",
+            delimiter_tag=tag,
+            trusted_metadata=typed_meta,
+        )
+        trusted_part, untrusted_part = user_prompt.split(f"<{tag}>", 1)
+        self.assertIn("- GitHub Repository: owner/repo-a", trusted_part)
+        self.assertIn("- Pull Request Number: 42", trusted_part)
+        self.assertNotIn("owner/repo-a", untrusted_part)
+
+        goal_prompt = run_agent.build_user_turn_prompt(
+            "Fix bug #1",
+            is_slash_command=False,
+            title="Title",
+            description="",
+            additional_context="",
+            delimiter_tag=tag,
+            trusted_metadata={
+                "REPOSITORY": " owner/repo-a ",
+                "PULL_REQUEST_NUMBER": " 42 ",
+                "ISSUE_NUMBER": " 42 ",
+                "EVENT_NAME": "   ",
+                "IS_PULL_REQUEST": "true",
+            },
+        )
+        self.assertNotIn("Event Name:", goal_prompt)
+        self.assertNotIn("Issue/PR Number:", goal_prompt)
+        self.assertLess(
+            goal_prompt.index("Trusted Context:\n- GitHub Repository: owner/repo-a"),
+            goal_prompt.index(f"<{tag}_goal>"),
+        )
+
     def test_github_mcp_scoping_and_validate_tool_call(self):
         repo = "rsamborski/run-agy-sdk"
 
