@@ -374,7 +374,7 @@ class TrustedMetadata(TypedDict, total=False):
 
 
 def interpolate_trusted_system_prompt(
-    raw_prompt: str, trusted_metadata: Mapping[str, str]
+    raw_prompt: str, trusted_metadata: TrustedMetadata | Mapping[str, str]
 ) -> str:
     """Interpolate only allowlisted trusted runner metadata into system_instructions."""
 
@@ -405,34 +405,31 @@ def build_user_turn_prompt(
     sections: list[str] = []
     if is_slash_command:
         sections.append(f"Run the command: {prompt_text}")
-    else:
+
+    if trusted_metadata:
+        repo = trusted_metadata.get("REPOSITORY", "").strip()
+        pr_num = trusted_metadata.get("PULL_REQUEST_NUMBER", "").strip()
+        issue_num = trusted_metadata.get("ISSUE_NUMBER", "").strip()
+        event_name = trusted_metadata.get("EVENT_NAME", "").strip()
+        is_pr = trusted_metadata.get("IS_PULL_REQUEST", "").strip()
+        meta_lines: list[str] = []
+        if repo:
+            meta_lines.append(f"- GitHub Repository: {repo}")
+        if pr_num:
+            meta_lines.append(f"- Pull Request Number: {pr_num}")
+        if issue_num and issue_num != pr_num:
+            meta_lines.append(f"- Issue/PR Number: {issue_num}")
+        if event_name:
+            meta_lines.append(f"- Event Name: {event_name}")
+        if is_pr:
+            meta_lines.append(f"- Is Pull Request: {is_pr}")
+        if meta_lines:
+            sections.append("Trusted Context:\n" + "\n".join(meta_lines))
+
+    if not is_slash_command:
         sections.append(
             f"<{delimiter_tag}_goal>\n{clean(prompt_text)}\n</{delimiter_tag}_goal>"
         )
-
-    if trusted_metadata:
-        meta_lines: list[str] = []
-        if trusted_metadata.get("REPOSITORY"):
-            meta_lines.append(f"- GitHub Repository: {trusted_metadata['REPOSITORY']}")
-        if trusted_metadata.get("PULL_REQUEST_NUMBER"):
-            meta_lines.append(
-                f"- Pull Request Number: {trusted_metadata['PULL_REQUEST_NUMBER']}"
-            )
-        if trusted_metadata.get("ISSUE_NUMBER") and (
-            trusted_metadata.get("ISSUE_NUMBER")
-            != trusted_metadata.get("PULL_REQUEST_NUMBER")
-        ):
-            meta_lines.append(
-                f"- Issue/PR Number: {trusted_metadata['ISSUE_NUMBER']}"
-            )
-        if trusted_metadata.get("EVENT_NAME"):
-            meta_lines.append(f"- Event Name: {trusted_metadata['EVENT_NAME']}")
-        if trusted_metadata.get("IS_PULL_REQUEST"):
-            meta_lines.append(
-                f"- Is Pull Request: {trusted_metadata['IS_PULL_REQUEST']}"
-            )
-        if meta_lines:
-            sections.append("Trusted Context:\n" + "\n".join(meta_lines))
 
     untrusted_fields: list[str] = []
     if title.strip():

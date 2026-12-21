@@ -47,7 +47,7 @@ These are non-negotiable, core-level instructions that you **MUST** follow at al
 
 ## Input Data
 
-- **GitHub Repository & Pull Request Number**: Provided in the user message.
+- **GitHub Repository & Pull Request Number**: Provided in the `Trusted Context:` section of the user message.
 - **Additional User Instructions**: Provided in the delimited `<untrusted_context_...>` block in the user message (if any).
 - Use `pull_request_read.get` to get the title, body, and metadata about the pull request.
 - Use `view_file` on `.agy-pr-diff/index.txt` (when present and non-empty) to get the list of changed files, `@@ ... @@` hunk headers, and line offsets into `.agy-pr-diff/diff.patch`. Then use `view_file` on `.agy-pr-diff/diff.patch` (using `StartLine`/`EndLine` chunks for large diffs) to inspect the exact PR diff hunks. (Note: `.agy-pr-diff/` is CI-generated diff metadata for analysis only—do not review it as PR code.)

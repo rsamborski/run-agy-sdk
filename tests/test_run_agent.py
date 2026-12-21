@@ -579,6 +579,17 @@ class TestSecurityHelpers(unittest.TestCase):
             self.assertNotIn("!{", raw_prompt)
 
         tag = "untrusted_context_deadbeef12345678"
+        typed_meta: run_agent.TrustedMetadata = {
+            "REPOSITORY": "owner/repo-a",
+            "PULL_REQUEST_NUMBER": "42",
+            "ISSUE_NUMBER": "42",
+            "EVENT_NAME": "pull_request",
+            "IS_PULL_REQUEST": "true",
+        }
+        self.assertEqual(
+            run_agent.interpolate_trusted_system_prompt("static", typed_meta),
+            "static",
+        )
         user_prompt = run_agent.build_user_turn_prompt(
             "/antigravity-review",
             is_slash_command=True,
@@ -586,18 +597,34 @@ class TestSecurityHelpers(unittest.TestCase):
             description="PR body",
             additional_context="",
             delimiter_tag=tag,
-            trusted_metadata={
-                "REPOSITORY": "owner/repo-a",
-                "PULL_REQUEST_NUMBER": "42",
-                "ISSUE_NUMBER": "42",
-                "EVENT_NAME": "pull_request",
-                "IS_PULL_REQUEST": "true",
-            },
+            trusted_metadata=typed_meta,
         )
         trusted_part, untrusted_part = user_prompt.split(f"<{tag}>", 1)
         self.assertIn("- GitHub Repository: owner/repo-a", trusted_part)
         self.assertIn("- Pull Request Number: 42", trusted_part)
         self.assertNotIn("owner/repo-a", untrusted_part)
+
+        goal_prompt = run_agent.build_user_turn_prompt(
+            "Fix bug #1",
+            is_slash_command=False,
+            title="Title",
+            description="",
+            additional_context="",
+            delimiter_tag=tag,
+            trusted_metadata={
+                "REPOSITORY": " owner/repo-a ",
+                "PULL_REQUEST_NUMBER": " 42 ",
+                "ISSUE_NUMBER": " 42 ",
+                "EVENT_NAME": "   ",
+                "IS_PULL_REQUEST": "true",
+            },
+        )
+        self.assertNotIn("Event Name:", goal_prompt)
+        self.assertNotIn("Issue/PR Number:", goal_prompt)
+        self.assertLess(
+            goal_prompt.index("Trusted Context:\n- GitHub Repository: owner/repo-a"),
+            goal_prompt.index(f"<{tag}_goal>"),
+        )
 
     def test_github_mcp_scoping_and_validate_tool_call(self):
         repo = "rsamborski/run-agy-sdk"
