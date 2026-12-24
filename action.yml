@@ -128,93 +128,6 @@ runs:
         AGY_INPUT_API_KEY: '${{ inputs.api-key }}'
         AGY_INPUT_GITHUB_TOKEN: '${{ inputs.github-token }}'
 
-    - name: 'Prepare Trusted PR Diff'
-      id: 'prepare_pr_diff'
-      if: "${{ (inputs.mode == 'review' || inputs.prompt == '/antigravity-review') && inputs.github_pr_number != '' }}"
-      shell: 'bash'
-      run: |-
-        set -euo pipefail
-        umask 077
-        DIFF_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/agy-pr-diff-XXXXXX")"
-        python3 - "${DIFF_DIR}" <<'PY'
-        import os, sys, urllib.request
-
-        diff_dir = sys.argv[1]
-        repo = os.environ.get("AGY_REPOSITORY", "")
-        pr_num = os.environ.get("AGY_PR_NUMBER", "")
-        token = os.environ.get("AGY_GITHUB_TOKEN", "")
-        lockfile_names = {
-            "uv.lock",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "yarn.lock",
-            "poetry.lock",
-            "Cargo.lock",
-        }
-        if not (repo and pr_num and token):
-            sys.exit(0)
-
-        url = f"https://api.github.com/repos/{repo}/pulls/{pr_num}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github.v3.diff",
-                "User-Agent": "run-agy-sdk",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw_diff = resp.read().decode("utf-8", errors="replace")
-        except Exception as exc:
-            print(f"::warning::Could not pre-fetch PR diff ({exc}); agent will use MCP fallback.", file=sys.stderr)
-            sys.exit(0)
-
-        chunks = []
-        current = []
-        for line in raw_diff.splitlines(keepends=True):
-            if line.startswith("diff --git ") and current:
-                chunks.append("".join(current))
-                current = [line]
-            else:
-                current.append(line)
-        if current:
-            chunks.append("".join(current))
-
-        kept_patches = []
-        index_lines = []
-        patch_line = 1
-        for chunk in chunks:
-            first_line = chunk.splitlines()[0] if chunk else ""
-            parts = first_line.split(" b/", 1)
-            filepath = parts[1].strip() if len(parts) == 2 else first_line
-            if os.path.basename(filepath) in lockfile_names:
-                index_lines.append(f"{filepath} (lockfile diff omitted)")
-                continue
-            chunk_lines = chunk.splitlines()
-            start = patch_line
-            end = start + len(chunk_lines) - 1
-            hunks = [ln for ln in chunk_lines if ln.startswith("@@ ")]
-            hunk_summary = " | ".join(hunks[:5]) + (" | ..." if len(hunks) > 5 else "")
-            index_lines.append(f"{filepath} [lines {start}-{end}]: {hunk_summary}")
-            kept_patches.append(chunk)
-            patch_line = end + 1
-
-        with open(os.path.join(diff_dir, "index.txt"), "w", encoding="utf-8") as f:
-            f.write("\n".join(index_lines) + ("\n" if index_lines else ""))
-        with open(os.path.join(diff_dir, "diff.patch"), "w", encoding="utf-8") as f:
-            f.write("".join(kept_patches))
-        PY
-        if [ -f "${DIFF_DIR}/index.txt" ]; then
-          echo "diff_dir=${DIFF_DIR}" >> "${GITHUB_OUTPUT}"
-        else
-          rm -rf "${DIFF_DIR}"
-        fi
-      env:
-        AGY_REPOSITORY: '${{ github.repository }}'
-        AGY_PR_NUMBER: '${{ inputs.github_pr_number }}'
-        AGY_GITHUB_TOKEN: '${{ inputs.github-token }}'
-
     - name: 'Run Antigravity SDK Agent'
       id: 'agy_run'
       shell: 'bash'
@@ -242,7 +155,6 @@ runs:
       env:
         AGY_CREDENTIALS_FILE: '${{ steps.prepare_creds.outputs.creds_file }}'
         AGY_CREDENTIALS_DIR: '${{ steps.prepare_creds.outputs.creds_dir }}'
-        AGY_TRUSTED_PR_DIFF_DIR: '${{ steps.prepare_pr_diff.outputs.diff_dir }}'
         AGY_WORKSPACE_DIR: '${{ inputs.workspace-dir }}'
         AGY_SANDBOX_PROFILE: '${{ inputs.sandbox-profile }}'
         AGY_TRUST_WORKSPACE: '${{ inputs.trust-workspace }}'
@@ -271,9 +183,5 @@ runs:
         if [ -n "${AGY_CREDENTIALS_DIR:-}" ] && [ -d "${AGY_CREDENTIALS_DIR}" ]; then
           rm -rf "${AGY_CREDENTIALS_DIR}"
         fi
-        if [ -n "${AGY_PR_DIFF_DIR:-}" ] && [ -d "${AGY_PR_DIFF_DIR}" ]; then
-          rm -rf "${AGY_PR_DIFF_DIR}"
-        fi
       env:
         AGY_CREDENTIALS_DIR: '${{ steps.prepare_creds.outputs.creds_dir }}'
-        AGY_PR_DIFF_DIR: '${{ steps.prepare_pr_diff.outputs.diff_dir }}'

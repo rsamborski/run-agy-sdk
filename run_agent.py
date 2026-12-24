@@ -15,6 +15,7 @@
 import asyncio
 import enum
 import inspect
+import io
 import json
 import math
 import os
@@ -282,7 +283,10 @@ def is_path_within_allowed_dirs(
     """Return True iff raw_path resolves (after symlink expansion) inside workspace_real or extra_allowed_dirs.
 
     Entries in extra_allowed_dirs ending with ``/*/mcp`` match ``<base>/<id>/mcp``
-    (e.g. ``<app_data_dir>/brain/<conversation_id>/mcp``) after symlink expansion.
+    (e.g. ``<app_data_dir>/brain/<conversation_id>/mcp``) and entries ending with
+    ``/*/.system_generated/steps/*/output.txt`` match SDK step output files
+    (e.g. ``<app_data_dir>/brain/<conversation_id>/.system_generated/steps/<step>/output.txt``)
+    after symlink expansion.
     """
     if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
         return False
@@ -675,7 +679,7 @@ def validate_tool_call(
     expected_repository: str,
     expected_pr_number: str,
     expected_issue_number: str,
-    allowed_readonly_dirs: tuple[str, ...] = (),
+    allowed_readonly_dirs: tuple[ReadonlyPathRule | str, ...] = (),
 ) -> tuple[bool, str]:
     """Deterministic security gate for all built-in and MCP tool calls."""
     if not tool_name:
@@ -1179,6 +1183,261 @@ _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _POSITIVE_ASCII_INT_RE = re.compile(r"^[1-9][0-9]*$")
 _NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
+_OMITTED_LOCKFILE_NAMES = frozenset(
+    {
+        "uv.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+        "Cargo.lock",
+    }
+)
+
+_LOCKFILE_ONLY_DIFF_NOTE = (
+    "# All changed files are omitted lockfiles; see index.txt.\n"
+)
+
+_GIT_UNQUOTE_SIMPLE_ESCAPES: dict[str, bytes] = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _validate_github_pr_target(
+    repository: str, pr_number: str, github_token: str
+) -> tuple[str, str, str] | None:
+    """Validate repository, PR number, and token before interpolating into GitHub API URLs."""
+    repo_clean = (repository or "").strip()
+    pr_clean = (pr_number or "").strip()
+    token_clean = (github_token or "").strip()
+    if (
+        not _GITHUB_REPO_RE.fullmatch(repo_clean)
+        or any(seg in {".", ".."} for seg in repo_clean.split("/"))
+        or not _POSITIVE_ASCII_INT_RE.fullmatch(pr_clean)
+        or not token_clean
+    ):
+        return None
+    return repo_clean, pr_clean, token_clean
+
+
+def _scan_git_quoted_end(text: str, start: int) -> int | None:
+    """Return the index of the closing quote for a git C-quoted string at `start`, or None."""
+    if start >= len(text) or text[start] != '"':
+        return None
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return None
+
+
+def _unquote_git_path(token: str) -> str:
+    """Unquote a git C-quoted path token, decoding octal UTF-8 and C escape sequences."""
+    if len(token) < 2 or not (token.startswith('"') and token.endswith('"')):
+        return token
+    inner = token[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt in _GIT_UNQUOTE_SIMPLE_ESCAPES:
+                out.extend(_GIT_UNQUOTE_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < len(inner) and all(
+                "0" <= c <= "7" for c in inner[i + 1 : i + 4]
+            ):
+                out.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _parse_diff_git_b_path(header_line: str) -> str:
+    """Extract the destination path (without leading 'b/') from a 'diff --git' header line."""
+    header = header_line.rstrip("\r\n")
+    if not header.startswith("diff --git "):
+        return header
+    rest = header[len("diff --git ") :]
+
+    if rest.startswith('"'):
+        a_end = _scan_git_quoted_end(rest, 0)
+        if a_end is not None and a_end + 1 < len(rest) and rest[a_end + 1] == " ":
+            b_unquoted = _unquote_git_path(rest[a_end + 2 :])
+            return b_unquoted[2:] if b_unquoted.startswith("b/") else b_unquoted
+
+    if rest.endswith('"'):
+        search_from = 0
+        while True:
+            sep = rest.find(' "', search_from)
+            if sep == -1:
+                break
+            if _scan_git_quoted_end(rest, sep + 1) == len(rest) - 1:
+                b_unquoted = _unquote_git_path(rest[sep + 1 :])
+                return b_unquoted[2:] if b_unquoted.startswith("b/") else b_unquoted
+            search_from = sep + 1
+
+    if (len(rest) - 1) % 2 == 0:
+        mid = (len(rest) - 1) // 2
+        if rest[mid] == " ":
+            left = rest[:mid]
+            right = rest[mid + 1 :]
+            if (
+                left.startswith("a/")
+                and right.startswith("b/")
+                and left[2:] == right[2:]
+            ):
+                return right[2:]
+
+    parts = rest.split(" b/", 1)
+    if len(parts) == 2:
+        return parts[1]
+    return header
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on '\\n', avoiding splits on \\r, \\x0c, or Unicode line separators."""
+    if not text:
+        return []
+    return list(io.StringIO(text, newline="\n"))
+
+
+def build_pr_diff_artifacts(
+    raw_diff: str,
+    *,
+    omitted_lockfiles: frozenset[str] = _OMITTED_LOCKFILE_NAMES,
+) -> tuple[str, str]:
+    """Build (index_text, patch_text) from a unified PR diff, omitting generated lockfiles."""
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    for line in _split_lf_lines(raw_diff):
+        if line.startswith("diff --git ") and current:
+            chunks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        chunks.append(current)
+
+    kept_patches: list[str] = []
+    index_lines: list[str] = []
+    patch_line = 1
+    for chunk_lines in chunks:
+        filepath = _parse_diff_git_b_path(chunk_lines[0])
+        display_path = filepath.replace("\r", "\\r").replace("\n", "\\n")
+        basename = filepath.rsplit("/", 1)[-1]
+        if basename in omitted_lockfiles:
+            index_lines.append(f"{display_path} (lockfile diff omitted)")
+            continue
+
+        normalized_lines = list(chunk_lines)
+        if not normalized_lines[-1].endswith("\n"):
+            normalized_lines[-1] = normalized_lines[-1] + "\n"
+
+        start = patch_line
+        end = start + len(normalized_lines) - 1
+        hunks = [
+            ln.rstrip("\r\n") for ln in normalized_lines if ln.startswith("@@ ")
+        ]
+        hunk_summary = " | ".join(hunks[:5]) + (" | ..." if len(hunks) > 5 else "")
+        index_lines.append(f"{display_path} [lines {start}-{end}]: {hunk_summary}")
+        kept_patches.append("".join(normalized_lines))
+        patch_line = end + 1
+
+    index_text = "\n".join(index_lines) + ("\n" if index_lines else "")
+    if kept_patches:
+        patch_text = "".join(kept_patches)
+    elif index_lines:
+        patch_text = _LOCKFILE_ONLY_DIFF_NOTE
+    else:
+        patch_text = ""
+    return index_text, patch_text
+
+
+def fetch_and_prepare_pr_diff(
+    repository: str,
+    pr_number: str,
+    github_token: str,
+    dest_dir: str,
+    *,
+    api_base_url: str = "https://api.github.com",
+) -> bool:
+    """Fetch PR diff via GitHub API and write index.txt + diff.patch into dest_dir."""
+    validated = _validate_github_pr_target(repository, pr_number, github_token)
+    if validated is None:
+        return False
+    repo_clean, pr_clean, token_clean = validated
+
+    base = api_base_url.rstrip("/")
+    url = f"{base}/repos/{repo_clean}/pulls/{pr_clean}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token_clean}",
+            "Accept": "application/vnd.github.v3.diff",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "run-agy-sdk",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw_diff = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        print(
+            f"::warning::Could not pre-fetch PR diff: HTTPError (HTTP {exc.code}); "
+            "agent will use MCP fallback.",
+            file=sys.stderr,
+        )
+        return False
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        print(
+            f"::warning::Could not pre-fetch PR diff: {type(exc).__name__}; "
+            "agent will use MCP fallback.",
+            file=sys.stderr,
+        )
+        return False
+
+    index_text, patch_text = build_pr_diff_artifacts(raw_diff)
+    if not index_text and not patch_text:
+        return False
+
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        with open(
+            os.path.join(dest_dir, "index.txt"), "w", encoding="utf-8", newline="\n"
+        ) as f:
+            f.write(index_text)
+        with open(
+            os.path.join(dest_dir, "diff.patch"), "w", encoding="utf-8", newline="\n"
+        ) as f:
+            f.write(patch_text)
+    except OSError as exc:
+        print(
+            f"::warning::Could not write PR diff artifacts: {type(exc).__name__}; "
+            "agent will use MCP fallback.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
 
 _REVIEW_SUBMISSION_TOOL_NAMES = frozenset(
     {
@@ -1242,16 +1501,10 @@ def post_budget_cap_fallback_review(
     allow_create_new: bool = True,
 ) -> str:
     """Submit an open PENDING review or post a COMMENT review when a review hits budget cap."""
-    repo_clean = (repository or "").strip()
-    pr_clean = (pr_number or "").strip()
-    token_clean = (github_token or "").strip()
-    if (
-        not _GITHUB_REPO_RE.fullmatch(repo_clean)
-        or any(seg in {".", ".."} for seg in repo_clean.split("/"))
-        or not _POSITIVE_ASCII_INT_RE.fullmatch(pr_clean)
-        or not token_clean
-    ):
+    validated = _validate_github_pr_target(repository, pr_number, github_token)
+    if validated is None:
         return "skipped"
+    repo_clean, pr_clean, token_clean = validated
 
     headers = {
         "Authorization": f"Bearer {token_clean}",
@@ -1510,17 +1763,20 @@ async def main() -> None:
 
     if is_review_mode:
         _remove_workspace_diff_dir(workspace_real)
-        if (
-            trusted_diff_dir
-            and os.path.isdir(trusted_diff_dir)
-            and not is_path_within_workspace(trusted_diff_dir, workspace_real)
-        ):
-            dest_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
-            os.makedirs(dest_diff_dir, exist_ok=True)
-            for fname in ("index.txt", "diff.patch"):
-                src_file = os.path.join(trusted_diff_dir, fname)
-                if os.path.isfile(src_file) and not os.path.islink(src_file):
-                    shutil.copy2(src_file, os.path.join(dest_diff_dir, fname))
+        dest_diff_dir = os.path.join(workspace_real, ".agy-pr-diff")
+        if trusted_diff_dir:
+            if os.path.isdir(trusted_diff_dir) and not is_path_within_workspace(
+                trusted_diff_dir, workspace_real
+            ):
+                os.makedirs(dest_diff_dir, exist_ok=True)
+                for fname in ("index.txt", "diff.patch"):
+                    src_file = os.path.join(trusted_diff_dir, fname)
+                    if os.path.isfile(src_file) and not os.path.islink(src_file):
+                        shutil.copy2(src_file, os.path.join(dest_diff_dir, fname))
+        else:
+            fetch_and_prepare_pr_diff(
+                repository, pr_number, github_token, dest_diff_dir
+            )
 
     os.chdir(workspace_real)
 
