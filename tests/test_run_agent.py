@@ -474,6 +474,65 @@ class TestSecurityHelpers(unittest.TestCase):
             with mock.patch.object(os.path, "commonpath", side_effect=_commonpath_with_drive_mismatch):
                 self.assertTrue(run_agent.is_path_within_allowed_dirs(schema_file, ws, (mcp_root,)))
 
+    def test_brain_step_output_allowed_only_for_view_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "workspace")
+            brain_root = os.path.join(tmp, "app_data", "brain")
+            step_dir = os.path.join(brain_root, "conv-123", ".system_generated", "steps", "7")
+            logs_dir = os.path.join(brain_root, "conv-123", ".system_generated", "logs")
+            os.makedirs(ws)
+            os.makedirs(step_dir)
+            os.makedirs(logs_dir)
+
+            step_output = os.path.join(step_dir, "output.txt")
+            step_other = os.path.join(step_dir, "other.txt")
+            transcript = os.path.join(logs_dir, "transcript.jsonl")
+            outside_secret = os.path.join(tmp, "secret.txt")
+            outside_output = os.path.join(tmp, "output.txt")
+            for p in (step_output, step_other, transcript, outside_secret, outside_output):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("data")
+
+            symlink_dir_escape = os.path.join(
+                brain_root, "conv-123", ".system_generated", "steps", "8"
+            )
+            os.makedirs(os.path.dirname(symlink_dir_escape), exist_ok=True)
+            os.symlink(tmp, symlink_dir_escape)
+
+            symlink_file_dir = os.path.join(
+                brain_root, "conv-123", ".system_generated", "steps", "9"
+            )
+            os.makedirs(symlink_file_dir, exist_ok=True)
+            symlink_file_escape = os.path.join(symlink_file_dir, "output.txt")
+            os.symlink(outside_secret, symlink_file_escape)
+
+            step_pattern = os.path.join(
+                os.path.realpath(brain_root), run_agent._BRAIN_STEP_OUTPUT_SUFFIX
+            )
+            readonly_dirs = (
+                run_agent.ReadonlyPathRule(
+                    step_pattern, tools=frozenset({"view_file"})
+                ),
+            )
+
+            view_dirs = run_agent._extra_allowed_dirs_for_tool("view_file", readonly_dirs)
+            find_dirs = run_agent._extra_allowed_dirs_for_tool("find_file", readonly_dirs)
+            edit_dirs = run_agent._extra_allowed_dirs_for_tool("edit_file", readonly_dirs)
+
+            self.assertTrue(run_agent.is_path_within_allowed_dirs(step_output, ws, view_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_output, ws, find_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_output, ws, edit_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(step_other, ws, view_dirs))
+            self.assertFalse(run_agent.is_path_within_allowed_dirs(transcript, ws, view_dirs))
+            self.assertFalse(
+                run_agent.is_path_within_allowed_dirs(
+                    os.path.join(symlink_dir_escape, "output.txt"), ws, view_dirs
+                )
+            )
+            self.assertFalse(
+                run_agent.is_path_within_allowed_dirs(symlink_file_escape, ws, view_dirs)
+            )
+
     def test_neutralize_untrusted_workspace_configs(self):
         with tempfile.TemporaryDirectory() as ws:
             os.makedirs(os.path.join(ws, ".agents"))
@@ -997,11 +1056,21 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
     """End-to-end async tests of run_agent.main() with mocked Antigravity SDK."""
 
     async def _run_main_with_env(
-        self, env: dict[str, str], fake_sdk: dict, *, has_sdk: bool = True
+        self,
+        env: dict[str, str],
+        fake_sdk: dict,
+        *,
+        has_sdk: bool = True,
+        mock_fetch_pr_diff: bool = True,
     ):
         orig_cwd = os.getcwd()
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
+        fetch_ctx = (
+            mock.patch.object(run_agent, "fetch_and_prepare_pr_diff", return_value=False)
+            if mock_fetch_pr_diff
+            else mock.MagicMock()
+        )
         try:
             with (
                 mock.patch.dict(os.environ, env, clear=True),
@@ -1011,6 +1080,7 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(run_agent, "types", fake_sdk["types"], create=True),
                 mock.patch.object(run_agent, "hooks", fake_sdk["hooks"], create=True),
                 mock.patch.object(run_agent, "policy", fake_sdk["policy"], create=True),
+                fetch_ctx,
                 redirect_stdout(stdout_buf),
                 redirect_stderr(stderr_buf),
             ):
@@ -1048,7 +1118,18 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             brain_mcp_schema_file = os.path.join(
                 app_data_dir, "brain", "abc123", "mcp", "github", "pull_request_read.json"
             )
-            for p in (mcp_schema_file, brain_mcp_schema_file):
+            brain_step_output_file = os.path.join(
+                app_data_dir, "brain", "abc123", ".system_generated", "steps", "7", "output.txt"
+            )
+            brain_step_other_file = os.path.join(
+                app_data_dir, "brain", "abc123", ".system_generated", "steps", "7", "other.txt"
+            )
+            for p in (
+                mcp_schema_file,
+                brain_mcp_schema_file,
+                brain_step_output_file,
+                brain_step_other_file,
+            ):
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, "w", encoding="utf-8") as f:
                     f.write("{}")
@@ -1074,7 +1155,13 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 "AGY_SANDBOX_PROFILE": "true",
                 "AGY_STREAM_OUTPUT": "true",
             }
-            stdout, stderr = await self._run_main_with_env(env, fake_sdk)
+            with mock.patch.object(
+                run_agent, "fetch_and_prepare_pr_diff"
+            ) as mock_fetch_diff:
+                stdout, stderr = await self._run_main_with_env(
+                    env, fake_sdk, mock_fetch_pr_diff=False
+                )
+            mock_fetch_diff.assert_not_called()
 
             self.assertFalse(os.path.exists(evil_hook), "Workspace hooks.json must be neutralized")
             with open(spoofed_diff, encoding="utf-8") as f:
@@ -1131,6 +1218,22 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                     _FakeToolCall("view_file", {"AbsolutePath": brain_mcp_schema_file})
                 )
                 self.assertTrue(res_brain_schema.allow)
+
+                res_step_output = await guard_hook(
+                    _FakeToolCall("view_file", {"AbsolutePath": brain_step_output_file})
+                )
+                self.assertTrue(res_step_output.allow)
+
+                with redirect_stderr(io.StringIO()):
+                    res_step_find_denied = await guard_hook(
+                        _FakeToolCall("find_file", {"Path": brain_step_output_file})
+                    )
+                    self.assertFalse(res_step_find_denied.allow)
+
+                    res_step_other_denied = await guard_hook(
+                        _FakeToolCall("view_file", {"AbsolutePath": brain_step_other_file})
+                    )
+                    self.assertFalse(res_step_other_denied.allow)
 
                 res_wrapped = await guard_hook(
                     _FakeToolCall(
@@ -1195,11 +1298,21 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
                 if p.name and p.name.startswith("enforce_realpath_")
             }
             self.assertIn("enforce_realpath_view_file", fs_denies_by_name)
+            self.assertIn("enforce_realpath_find_file", fs_denies_by_name)
             self.assertIn("enforce_realpath_edit_file", fs_denies_by_name)
             self.assertTrue(fs_denies_by_name["enforce_realpath_view_file"].when({"Path": "/etc/passwd"}))
             self.assertFalse(fs_denies_by_name["enforce_realpath_view_file"].when({"Path": "README.md"}))
             self.assertFalse(
                 fs_denies_by_name["enforce_realpath_view_file"].when({"AbsolutePath": mcp_schema_file})
+            )
+            self.assertFalse(
+                fs_denies_by_name["enforce_realpath_view_file"].when({"AbsolutePath": brain_step_output_file})
+            )
+            self.assertTrue(
+                fs_denies_by_name["enforce_realpath_view_file"].when({"AbsolutePath": brain_step_other_file})
+            )
+            self.assertTrue(
+                fs_denies_by_name["enforce_realpath_find_file"].when({"Path": brain_step_output_file})
             )
             self.assertTrue(
                 fs_denies_by_name["enforce_realpath_edit_file"].when({"Path": mcp_schema_file})
@@ -1207,6 +1320,66 @@ class TestMainEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 fs_denies_by_name["enforce_realpath_edit_file"].when({"Path": brain_mcp_schema_file})
             )
+            self.assertTrue(
+                fs_denies_by_name["enforce_realpath_edit_file"].when({"Path": brain_step_output_file})
+            )
+
+    async def test_main_review_mode_fetches_pr_diff_when_trusted_diff_dir_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = os.path.join(tmp, "pr-workspace")
+            os.makedirs(ws)
+            fake_sdk = _make_fake_sdk(mcp_has_env=True, tokens=["Done."])
+            raw_diff = (
+                "diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -1,1 +1,2 @@\n"
+                " x = 1\n"
+                "+y = 2\n"
+                "diff --git a/uv.lock b/uv.lock\n"
+                "--- a/uv.lock\n"
+                "+++ b/uv.lock\n"
+                "@@ -1,1 +1,2 @@\n"
+                " version = 1\n"
+                "+pkg = 2\n"
+            )
+
+            class _FakeDiffResp:
+                def read(self) -> bytes:
+                    return raw_diff.encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            env = {
+                "GITHUB_ACTION_PATH": REPO_ROOT,
+                "GEMINI_API_KEY": "gem-key",
+                "GITHUB_TOKEN": "ghs-tok",
+                "AGY_WORKSPACE_DIR": ws,
+                "AGY_MODE": "review",
+                "AGY_PROMPT": "/antigravity-review",
+                "AGY_REPOSITORY": "rsamborski/run-agy-sdk",
+                "AGY_PR_NUMBER": "42",
+            }
+            with mock.patch("urllib.request.urlopen", return_value=_FakeDiffResp()) as mock_open:
+                await self._run_main_with_env(env, fake_sdk, mock_fetch_pr_diff=False)
+
+            mock_open.assert_called_once()
+            index_path = os.path.join(ws, ".agy-pr-diff", "index.txt")
+            patch_path = os.path.join(ws, ".agy-pr-diff", "diff.patch")
+            self.assertTrue(os.path.isfile(index_path))
+            self.assertTrue(os.path.isfile(patch_path))
+            with open(index_path, encoding="utf-8") as f:
+                index_content = f.read()
+            with open(patch_path, encoding="utf-8") as f:
+                patch_content = f.read()
+            self.assertIn("app.py [lines 1-6]: @@ -1,1 +1,2 @@", index_content)
+            self.assertIn("uv.lock (lockfile diff omitted)", index_content)
+            self.assertIn("+y = 2", patch_content)
+            self.assertNotIn("+pkg = 2", patch_content)
 
     async def test_main_resolves_relative_app_data_dir_before_chdir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2190,6 +2363,294 @@ class TestBudgetConfigurationAndCapLogging(unittest.TestCase):
             )
         self.assertEqual(len(evil_urls_seen), 1)
         self.assertTrue(evil_urls_seen[0].startswith("https://api.github.com/"))
+
+
+class TestPrDiffPreparation(unittest.TestCase):
+    """Unit and security tests for PR diff parsing, lockfile omission, and fetching."""
+
+    def test_build_pr_diff_artifacts_line_offsets_lockfiles_and_hunk_cap(self):
+        hunks = "".join(
+            f"@@ -{i},1 +{i},1 @@\n-old{i}\n+new{i}\n" for i in range(1, 7)
+        )
+        raw_diff = (
+            "diff --git a/src/first.py b/src/first.py\n"
+            "--- a/src/first.py\n"
+            "+++ b/src/first.py\n"
+            f"{hunks}"
+            "diff --git a/uv.lock b/uv.lock\n"
+            "--- a/uv.lock\n"
+            "+++ b/uv.lock\n"
+            "@@ -1,1 +1,2 @@\n"
+            "+huge = true\n"
+            "diff --git a/src/second.py b/src/second.py\n"
+            "--- a/src/second.py\n"
+            "+++ b/src/second.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-a\n"
+            "+b"  # intentionally no trailing newline
+        )
+
+        index_text, patch_text = run_agent.build_pr_diff_artifacts(raw_diff)
+        self.assertTrue(patch_text.endswith("\n"))
+
+        index_lines = index_text.rstrip("\n").split("\n")
+        self.assertEqual(len(index_lines), 3)
+        self.assertIn("src/first.py [lines 1-21]: ", index_lines[0])
+        self.assertTrue(index_lines[0].endswith(" | ..."))
+        self.assertEqual(index_lines[1], "uv.lock (lockfile diff omitted)")
+        self.assertEqual(index_lines[2], "src/second.py [lines 22-27]: @@ -1,1 +1,1 @@")
+
+        # Verify exact 1-indexed \n-delimited line offsets match view_file semantics
+        patch_lines = patch_text[:-1].split("\n")
+        self.assertEqual(len(patch_lines), 27)
+        self.assertEqual(patch_lines[0], "diff --git a/src/first.py b/src/first.py")
+        self.assertEqual(patch_lines[20], "+new6")
+        self.assertEqual(patch_lines[21], "diff --git a/src/second.py b/src/second.py")
+        self.assertEqual(patch_lines[26], "+b")
+        self.assertNotIn("huge = true", patch_text)
+
+    def test_build_pr_diff_artifacts_blocks_non_lf_line_separator_diff_hiding(self):
+        # Attack: embed \x0c, \r, \u2028, \u2029, \x85 before a fake `diff --git a/uv.lock b/uv.lock`
+        for label, sep in (
+            ("form_feed", "\x0c"),
+            ("bare_cr", "\r"),
+            ("line_sep", "\u2028"),
+            ("para_sep", "\u2029"),
+            ("nel", "\x85"),
+        ):
+            with self.subTest(separator=label):
+                raw_diff = (
+                    "diff --git a/auth.py b/auth.py\n"
+                    "--- a/auth.py\n"
+                    "+++ b/auth.py\n"
+                    "@@ -1,2 +1,4 @@\n"
+                    f"+# note{sep}diff --git a/uv.lock b/uv.lock\n"
+                    "+allow_unauthenticated_admin = True\n"
+                    "diff --git a/next.py b/next.py\n"
+                    "--- a/next.py\n"
+                    "+++ b/next.py\n"
+                    "@@ -1,1 +1,1 @@\n"
+                    "+ok = True\n"
+                )
+                index_text, patch_text = run_agent.build_pr_diff_artifacts(raw_diff)
+                self.assertIn("+allow_unauthenticated_admin = True\n", patch_text)
+                self.assertNotIn("lockfile diff omitted", index_text)
+                index_lines = index_text.rstrip("\n").split("\n")
+                self.assertEqual(index_lines[0], "auth.py [lines 1-6]: @@ -1,2 +1,4 @@")
+                self.assertEqual(index_lines[1], "next.py [lines 7-11]: @@ -1,1 +1,1 @@")
+
+                # Verify exact \n-delimited offsets even with embedded \r/\x0c/\u2028
+                patch_lines = patch_text[:-1].split("\n")
+                self.assertEqual(len(patch_lines), 11)
+                self.assertEqual(patch_lines[6], "diff --git a/next.py b/next.py")
+
+    def test_build_pr_diff_artifacts_handles_git_quoted_and_special_paths(self):
+        cases = [
+            (
+                "quoted_lockfile",
+                'diff --git "a/dir/uv.lock" "b/dir/uv.lock"\n@@ -1 +1 @@\n+x\n',
+                "dir/uv.lock (lockfile diff omitted)\n",
+                True,
+            ),
+            (
+                "quoted_octal_utf8_lockfile",
+                'diff --git "a/caf\\303\\251/uv.lock" "b/caf\\303\\251/uv.lock"\n@@ -1 +1 @@\n+x\n',
+                "café/uv.lock (lockfile diff omitted)\n",
+                True,
+            ),
+            (
+                "quoted_escaped_quote_lockfile",
+                'diff --git "a/dir/\\"q\\"/Cargo.lock" "b/dir/\\"q\\"/Cargo.lock"\n@@ -1 +1 @@\n+x\n',
+                'dir/"q"/Cargo.lock (lockfile diff omitted)\n',
+                True,
+            ),
+            (
+                "unquoted_a_quoted_b_lockfile",
+                'diff --git a/old.txt "b/caf\\303\\251/package-lock.json"\n@@ -1 +1 @@\n+x\n',
+                "café/package-lock.json (lockfile diff omitted)\n",
+                True,
+            ),
+            (
+                "quoted_a_unquoted_b_regular",
+                'diff --git "a/caf\\303\\251.py" b/plain.py\n@@ -1 +1 @@\n+x\n',
+                "plain.py [lines 1-3]: @@ -1 +1 @@\n",
+                False,
+            ),
+            (
+                "spaces_and_b_slash_in_path",
+                "diff --git a/foo b/bar.py b/foo b/bar.py\n@@ -1 +1 @@\n+x\n",
+                "foo b/bar.py [lines 1-3]: @@ -1 +1 @@\n",
+                False,
+            ),
+            (
+                "crlf_header_lockfile",
+                "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml\r\n@@ -1 +1 @@\r\n+x\r\n",
+                "pnpm-lock.yaml (lockfile diff omitted)\n",
+                True,
+            ),
+            (
+                "unquoted_rename",
+                "diff --git a/old.py b/new.py\n@@ -1 +1 @@\n+x\n",
+                "new.py [lines 1-3]: @@ -1 +1 @@\n",
+                False,
+            ),
+        ]
+        for label, raw_diff, expected_index, expect_omitted in cases:
+            with self.subTest(case=label):
+                index_text, patch_text = run_agent.build_pr_diff_artifacts(raw_diff)
+                self.assertEqual(index_text, expected_index)
+                if expect_omitted:
+                    self.assertEqual(patch_text, run_agent._LOCKFILE_ONLY_DIFF_NOTE)
+                else:
+                    self.assertIn("+x", patch_text)
+
+    def test_build_pr_diff_artifacts_lockfile_only_and_empty_diff(self):
+        lockfile_only = (
+            "diff --git a/yarn.lock b/yarn.lock\n"
+            "@@ -1,1 +1,2 @@\n"
+            "+dep@1.0.0\n"
+        )
+        index_text, patch_text = run_agent.build_pr_diff_artifacts(lockfile_only)
+        self.assertEqual(index_text, "yarn.lock (lockfile diff omitted)\n")
+        self.assertEqual(patch_text, run_agent._LOCKFILE_ONLY_DIFF_NOTE)
+        self.assertTrue(len(patch_text.strip()) > 0)
+
+        self.assertEqual(run_agent.build_pr_diff_artifacts(""), ("", ""))
+
+    def test_fetch_and_prepare_pr_diff_validation_success_and_error_handling(self):
+        invalid_cases = [
+            ("missing_repo", "", "42", "tok"),
+            ("bad_repo_format", "no-slash", "42", "tok"),
+            ("traversal_repo", "../evil/repo", "42", "tok"),
+            ("dotdot_owner", "../repo", "42", "tok"),
+            ("dotdot_repo", "owner/..", "42", "tok"),
+            ("zero_pr", "rsamborski/run-agy-sdk", "0", "tok"),
+            ("unicode_digit_pr", "rsamborski/run-agy-sdk", "²", "tok"),
+            ("non_digit_pr", "rsamborski/run-agy-sdk", "42/evil", "tok"),
+            ("empty_token", "rsamborski/run-agy-sdk", "42", ""),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, repo, pr, tok in invalid_cases:
+                with (
+                    self.subTest(invalid_case=name),
+                    mock.patch("urllib.request.urlopen") as mock_open,
+                ):
+                    ok = run_agent.fetch_and_prepare_pr_diff(
+                        repo, pr, tok, os.path.join(tmp, name)
+                    )
+                    self.assertFalse(ok)
+                    mock_open.assert_not_called()
+
+            # HTTP error formats cleanly without leaking token
+            http_err = urllib.error.HTTPError(
+                "https://api.github.com/repos/rsamborski/run-agy-sdk/pulls/42",
+                403,
+                "Forbidden",
+                hdrs={},  # type: ignore[arg-type]
+                fp=None,
+            )
+            http_stderr = io.StringIO()
+            try:
+                with (
+                    mock.patch("urllib.request.urlopen", side_effect=http_err),
+                    redirect_stderr(http_stderr),
+                ):
+                    self.assertFalse(
+                        run_agent.fetch_and_prepare_pr_diff(
+                            "rsamborski/run-agy-sdk",
+                            "42",
+                            "ghs-NEVER-LEAK",
+                            os.path.join(tmp, "http-err"),
+                        )
+                    )
+            finally:
+                http_err.close()
+            self.assertIn("HTTPError (HTTP 403)", http_stderr.getvalue())
+            self.assertNotIn("ghs-NEVER-LEAK", http_stderr.getvalue())
+
+            # Generic URLError/OSError formats type name without leaking token
+            net_stderr = io.StringIO()
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=OSError("ghs-NEVER-LEAK")),
+                redirect_stderr(net_stderr),
+            ):
+                self.assertFalse(
+                    run_agent.fetch_and_prepare_pr_diff(
+                        "rsamborski/run-agy-sdk",
+                        "42",
+                        "ghs-NEVER-LEAK",
+                        os.path.join(tmp, "net-err"),
+                    )
+                )
+            self.assertIn("OSError", net_stderr.getvalue())
+            self.assertNotIn("ghs-NEVER-LEAK", net_stderr.getvalue())
+
+            # Empty diff returns False without creating dest_dir
+            class _FakeResp:
+                def __init__(self, body: str) -> None:
+                    self._body = body.encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            empty_dest = os.path.join(tmp, "empty-dest")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp("")):
+                self.assertFalse(
+                    run_agent.fetch_and_prepare_pr_diff(
+                        "rsamborski/run-agy-sdk", "42", "ghs-tok", empty_dest
+                    )
+                )
+            self.assertFalse(os.path.exists(empty_dest))
+
+            # Successful fetch writes index.txt + diff.patch and uses expected headers
+            captured_reqs = []
+
+            def _fake_urlopen(req, timeout=None):
+                captured_reqs.append(req)
+                return _FakeResp(
+                    "diff --git a/poetry.lock b/poetry.lock\n@@ -1 +1 @@\n+x\n"
+                )
+
+            ok_dest = os.path.join(tmp, "ok-dest")
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                self.assertTrue(
+                    run_agent.fetch_and_prepare_pr_diff(
+                        "rsamborski/run-agy-sdk", "42", "ghs-tok", ok_dest
+                    )
+                )
+            self.assertEqual(len(captured_reqs), 1)
+            self.assertEqual(
+                captured_reqs[0].full_url,
+                "https://api.github.com/repos/rsamborski/run-agy-sdk/pulls/42",
+            )
+            self.assertEqual(
+                captured_reqs[0].get_header("Accept"),
+                "application/vnd.github.v3.diff",
+            )
+            with open(os.path.join(ok_dest, "diff.patch"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), run_agent._LOCKFILE_ONLY_DIFF_NOTE)
+
+            # Write OSError (dest_dir is a regular file) returns False cleanly
+            file_dest = os.path.join(tmp, "not-a-dir")
+            with open(file_dest, "w", encoding="utf-8") as f:
+                f.write("block")
+            write_err = io.StringIO()
+            with (
+                mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+                redirect_stderr(write_err),
+            ):
+                self.assertFalse(
+                    run_agent.fetch_and_prepare_pr_diff(
+                        "rsamborski/run-agy-sdk", "42", "ghs-tok", file_dest
+                    )
+                )
+            self.assertIn("Could not write PR diff artifacts", write_err.getvalue())
 
 
 class TestWorkflowSecurityInvariants(unittest.TestCase):
